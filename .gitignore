@@ -1,0 +1,3 @@
+# Puzzle inputs are personal; the AoC author asks that they not be published.
+input*.txt
+**/input*
