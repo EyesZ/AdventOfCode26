@@ -1,3 +1,4 @@
 # Puzzle inputs are personal; the AoC author asks that they not be published.
 input*.txt
 **/input*
+day*/day[0-9][0-9]
