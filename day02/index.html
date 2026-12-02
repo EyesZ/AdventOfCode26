@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Day 02 · AoC 2026</title>
+  <link rel="stylesheet" href="../shared/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="site">
+      <a href="../index.html">← all days</a>
+      <a href="https://adventofcode.com/2026/day/2">puzzle</a>
+    </header>
+
+    <h1>Day 02: Waypoint Robot</h1>
+    <p class="lede">The world is a tape that repeats <code>r o y g b v</code> forever. Each instruction sends
+    the robot <b>forward</b> to the next waypoint of that colour — watch how far it travels.</p>
+
+    <div class="stage">
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="play">play</button>
+      <button id="step">step</button>
+      <button id="reset">reset</button>
+      <button id="variant">program: original</button>
+      <span class="spacer"></span>
+      <label for="speed">speed</label>
+      <input id="speed" type="range" min="0" max="100" value="55">
+    </div>
+
+    <div class="readout">
+      <div><span>step</span> <b id="r-step">0 / 0</b></div>
+      <div><span>at</span> <b id="r-at">red</b></div>
+      <div><span>move</span> <b id="r-move">0</b></div>
+      <div><span>distance</span> <b id="r-dist">0</b></div>
+    </div>
+
+    <details class="input">
+      <summary>use your own input</summary>
+      <textarea id="src" spellcheck="false"></textarea>
+      <button id="run">run with this input</button>
+    </details>
+
+    <section class="notes">
+      <h2>Notes</h2>
+      <p>Waypoints repeat forever in rainbow order — <code>r o y g b v r o y g b v …</code> — so the tape is
+      a 6-colour loop and the robot starts on the first <b>red</b>. Each input letter names the colour of the
+      next waypoint to reach; the robot always slides <b>forward</b> to it. One waypoint forward is distance 1,
+      so asking for the colour you're already on means going the whole way round — distance 6 (a long jump).</p>
+      <p><b>Part 1</b> runs the program as given. <b>Part 2</b> (the <code>sorted</code> program) rearranges
+      the same letters so each move travels as far as possible — grouped <code>r v b g y o</code>. Toggle with
+      the <code>program</code> button and watch the ribbon regroup, then travel much further.</p>
+      <p>Paste a puzzle example to check it: <code>obbvb</code> → 16, <code>roygbv</code> → 11,
+      <code>vbgyor</code> → 30, <code>vvvvvv</code> → 35 (sorted, <code>rybryb</code> → 32).</p>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    // The tape repeats in this order, starting on red. `tint` is a muted colour accent, not a fill.
+    const WHEEL = [
+      { ch: 'r', name: 'red',    tint: '#c2544e' },
+      { ch: 'o', name: 'orange', tint: '#bd883f' },
+      { ch: 'y', name: 'yellow', tint: '#a79234' },
+      { ch: 'g', name: 'green',  tint: '#539268' },
+      { ch: 'b', name: 'blue',   tint: '#5178ad' },
+      { ch: 'v', name: 'violet', tint: '#8a6fb3' },
+    ];
+    const idx = { r: 0, o: 1, y: 2, g: 3, b: 4, v: 5 };
+    const RANK = { r: 6, v: 5, b: 4, g: 3, y: 2, o: 1 };   // Part 2: furthest-first (group r v b g y o)
+    const colOf = c => WHEEL[((c % 6) + 6) % 6];           // colour of tape cell `c`
+
+    const SAMPLE = 'roygbvroygbvgybvorgyvbroygbbvroygvbyrogvryogbvoygbrv';
+    const REGROUP_MAX = 2000;   // above this, skip the per-band sort animation
+
+    // Forward distance from cell `cur` to the next waypoint of colour `dest` (same colour = 6).
+    const dist = (cur, dest) => ((dest - cur - 1 + 6) % 6) + 1;
+
+    function build(program) {
+      let cur = idx.r, total = 0;   // robot starts on the first red
+      const steps = [];
+      for (const ch of program) {
+        const dest = idx[ch];
+        const d = dist(cur, dest);
+        steps.push({ ch, dest, clicks: d, cumBefore: total, cumAfter: total + d });
+        total += d;
+        cur = dest;
+      }
+      return { steps, total };
+    }
+
+    const sortedOf = s => [...s].sort((a, b) => RANK[b] - RANK[a]).join('');
+    const easeInOut = t => t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+
+    // ---- state --------------------------------------------------------------
+    const $ = id => document.getElementById(id);
+    const canvas = $('canvas'), ctx = canvas.getContext('2d');
+    const stage = canvas.parentElement;
+
+    let baseInput = SAMPLE;      // raw letters
+    let variant = 'original';
+    let data = build(baseInput);
+    let chars = data.steps.map(s => s.ch);   // program in display order
+    let idxDone = 0;             // completed instructions
+    let cursorIdx = 0;           // instruction under the ribbon cursor
+    let robotPos = 0;            // fractional cell = cumulative distance
+    let total = 0;               // integer distance shown on the odometer
+    let playing = false, animating = false, regrouping = false, raf = 0;
+
+    // geometry (set in resize)
+    let W = 0, H = 0, cellW = 0, cellH = 0, trackCY = 0, ribbonY = 0, ribbonH = 0, PAD = 16;
+
+    const programFor = () => variant === 'sorted' ? sortedOf(baseInput) : baseInput;
+    const perUnitMs = () => 18 + (100 - +$('speed').value) * 2.2;   // ~240ms slow … ~18ms fast
+
+    // ---- layout -------------------------------------------------------------
+    const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+    function resize() {
+      W = stage.clientWidth;
+      cellW = Math.min(82, Math.max(46, (W - 32) / 9));
+      cellH = cellW;
+      H = Math.max(200, Math.round(cellH + 132));
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = W * dpr;
+      canvas.height = H * dpr;
+      canvas.style.height = H + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      trackCY = 48 + cellH / 2;
+      ribbonH = 22;
+      ribbonY = H - PAD - ribbonH;
+      draw();
+    }
+
+    function rr(x, y, w, h, r) {
+      r = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+    }
+
+    // ---- drawing (editorial / brand-matched) --------------------------------
+    function draw() {
+      const rule = css('--rule') || '#e5e1ea';
+      const fg = css('--fg') || '#1a1720';
+      const bg = css('--bg') || '#fff';
+      const surface = css('--surface') || '#f6f4f9';
+      const muted = css('--muted') || '#888';
+      const accent = css('--accent') || '#6d28d9';
+      const accent2 = css('--accent-2') || '#b5157e';
+      const cx = W / 2;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      const half = Math.ceil(W / (2 * cellW)) + 1;
+      const first = Math.max(0, Math.floor(robotPos) - half);
+      const last = Math.floor(robotPos) + half;
+      const topY = trackCY - cellH / 2;
+      const gap = Math.max(6, cellW * 0.12);
+      const curCell = Math.floor(robotPos + 1e-6);
+
+      // trail — a thin accent→accent-2 line from the start up to the robot
+      const startX = cx + (0 - robotPos) * cellW;
+      const tx0 = Math.max(PAD, startX);
+      if (cx > tx0) {
+        const g = ctx.createLinearGradient(tx0, 0, cx, 0);
+        g.addColorStop(0, accent2); g.addColorStop(1, accent);
+        ctx.strokeStyle = g; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(tx0, trackCY + cellH / 2 + 10);
+        ctx.lineTo(cx, trackCY + cellH / 2 + 10);
+        ctx.stroke();
+      }
+
+      for (let c = first; c <= last; c++) {
+        const xc = cx + (c - robotPos) * cellW;
+        const col = colOf(c);
+        const ahead = c > curCell;
+        const isCur = c === curCell;
+        const bw = cellW - gap, bh = cellH, bx = xc - bw / 2, by = topY;
+
+        rr(bx, by, bw, bh, 9);
+        ctx.globalAlpha = ahead ? 0.55 : 1;
+        ctx.fillStyle = surface; ctx.fill();
+        ctx.globalAlpha = 1;
+        if (isCur) {
+          rr(bx, by, bw, bh, 9); ctx.globalAlpha = 0.12; ctx.fillStyle = accent; ctx.fill(); ctx.globalAlpha = 1;
+          rr(bx, by, bw, bh, 9); ctx.lineWidth = 2; ctx.strokeStyle = accent; ctx.stroke();
+        } else {
+          rr(bx, by, bw, bh, 9); ctx.lineWidth = 1; ctx.strokeStyle = rule;
+          ctx.globalAlpha = ahead ? 0.6 : 1; ctx.stroke(); ctx.globalAlpha = 1;
+        }
+
+        ctx.globalAlpha = ahead ? 0.4 : 1;
+        ctx.fillStyle = fg;
+        ctx.font = `600 ${Math.max(15, cellW * 0.32)}px ui-monospace, Menlo, Consolas, monospace`;
+        ctx.fillText(col.ch, xc, trackCY - bh * 0.07);
+        // slim colour bar — identity as an accent, not a fill
+        const barW = bw * 0.46;
+        rr(xc - barW / 2, by + bh - 13, barW, 4, 2);
+        ctx.fillStyle = col.tint; ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      // start marker
+      if (0 >= first && 0 <= last) {
+        const x0 = cx + (0 - robotPos) * cellW - (cellW - gap) / 2;
+        ctx.strokeStyle = rule; ctx.setLineDash([3, 3]); ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(x0, topY - 6); ctx.lineTo(x0, trackCY + cellH / 2 + 16); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = muted; ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'left'; ctx.fillText('start', x0 + 4, trackCY + cellH / 2 + 26); ctx.textAlign = 'center';
+      }
+
+      // robot — a slim caret above the current cell
+      const tip = topY - 7;
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.moveTo(cx - 6, tip - 11); ctx.lineTo(cx + 6, tip - 11); ctx.lineTo(cx, tip); ctx.closePath();
+      ctx.fill();
+      ctx.font = '600 11px ui-monospace, monospace';
+      ctx.fillStyle = accent;
+      ctx.fillText('robot', cx, tip - 20);
+
+      // ---- program ribbon ----
+      const N = chars.length;
+      const bandW = (W - 2 * PAD) / Math.max(1, N);
+      ctx.fillStyle = muted; ctx.font = '11px ui-monospace, monospace';
+      ctx.textAlign = 'left'; ctx.fillText('program', PAD, ribbonY - 9); ctx.textAlign = 'center';
+      ctx.fillStyle = surface; ctx.fillRect(PAD, ribbonY, W - 2 * PAD, ribbonH);
+
+      for (let j = 0; j < N; j++) {
+        const x = PAD + j * bandW;
+        ctx.globalAlpha = j < cursorIdx ? 0.3 : 0.9;
+        ctx.fillStyle = WHEEL[idx[chars[j]]].tint;
+        ctx.fillRect(x, ribbonY, bandW + 0.6, ribbonH);
+        if (bandW >= 15) {
+          ctx.globalAlpha = j < cursorIdx ? 0.45 : 1;
+          ctx.fillStyle = '#fff';
+          ctx.font = `600 ${Math.min(13, bandW * 0.64)}px ui-monospace, monospace`;
+          ctx.fillText(chars[j], x + bandW / 2, ribbonY + ribbonH / 2 + 1);
+        }
+        ctx.globalAlpha = 1;
+      }
+      ctx.strokeStyle = rule; ctx.lineWidth = 1;
+      ctx.strokeRect(PAD, ribbonY, W - 2 * PAD, ribbonH);
+      if (N && cursorIdx < N) {
+        const cxr = PAD + (cursorIdx + 0.5) * bandW;
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.moveTo(cxr - 5, ribbonY - 5); ctx.lineTo(cxr + 5, ribbonY - 5); ctx.lineTo(cxr, ribbonY + 2);
+        ctx.closePath(); ctx.fill();
+      }
+    }
+
+    // ---- readout ------------------------------------------------------------
+    function readout(move) {
+      const N = data.steps.length;
+      $('r-step').textContent = `${idxDone} / ${N}`;
+      $('r-at').textContent = colOf(Math.floor(robotPos + 1e-6)).name;
+      $('r-move').textContent = move == null ? '—' : move;
+      $('r-dist').textContent = total;
+    }
+
+    // ---- animation ----------------------------------------------------------
+    function animateStep(i, done) {
+      const s = data.steps[i];
+      const dur = Math.min(600, Math.max(70, s.clicks * perUnitMs()));
+      const t0 = performance.now();
+      animating = true;
+      cursorIdx = i;
+      (function frame(now) {
+        const p = Math.min(1, (now - t0) / dur);
+        robotPos = s.cumBefore + s.clicks * p;
+        total = s.cumBefore + Math.min(s.clicks, Math.floor(s.clicks * p + 1e-9));
+        readout(s.clicks);
+        draw();
+        if (p < 1) { raf = requestAnimationFrame(frame); }
+        else {
+          robotPos = s.cumAfter;
+          total = s.cumAfter;
+          idxDone = i + 1;
+          cursorIdx = idxDone;
+          animating = false;
+          readout(s.clicks);
+          draw();
+          done && done();
+        }
+      })(t0);
+    }
+
+    function setPlay(on) { playing = on; $('play').textContent = on ? 'pause' : 'play'; }
+
+    function play() {
+      if (regrouping) return;
+      if (playing) { setPlay(false); return; }
+      if (idxDone >= data.steps.length) return;
+      setPlay(true);
+      (function next() {
+        if (!playing) return;
+        if (idxDone >= data.steps.length) { setPlay(false); readout(null); return; }
+        animateStep(idxDone, next);
+      })();
+    }
+
+    function step() {
+      if (animating || playing || regrouping) return;
+      if (idxDone >= data.steps.length) return;
+      animateStep(idxDone);
+    }
+
+    function reset() {
+      cancelAnimationFrame(raf);
+      animating = false;
+      regrouping = false;
+      setPlay(false);
+      idxDone = 0; cursorIdx = 0; robotPos = 0; total = 0;
+      draw();
+      readout(null);
+    }
+
+    function loadProgram(program) {
+      data = build(program);
+      chars = data.steps.map(s => s.ch);
+      reset();
+    }
+
+    // ---- part 2: toggle + regroup ------------------------------------------
+    function toggleVariant() {
+      if (animating || regrouping) return;
+      const toSorted = variant === 'original';
+      variant = toSorted ? 'sorted' : 'original';
+      $('variant').textContent = 'program: ' + variant;
+
+      const base = [...baseInput];
+      const N = base.length;
+      if (N > REGROUP_MAX) { loadProgram(programFor()); return; }
+
+      const order = base.map((ch, i) => ({ ch, i }))
+        .sort((a, b) => RANK[b.ch] - RANK[a.ch] || a.i - b.i);
+      const M = new Array(N);
+      order.forEach((it, slot) => { M[it.i] = slot; });
+
+      const bandW = (W - 2 * PAD) / Math.max(1, N);
+      const slotX = s => PAD + s * bandW;
+      const dur = 700, t0 = performance.now();
+      regrouping = true;
+      setPlay(false);
+      idxDone = 0; cursorIdx = 0; robotPos = 0; total = 0;
+
+      (function frame(now) {
+        const e = easeInOut(Math.min(1, (now - t0) / dur));
+        draw();
+        ctx.clearRect(0, ribbonY - 16, W, ribbonH + 20);
+        ctx.fillStyle = css('--muted') || '#888'; ctx.font = '11px ui-monospace, monospace';
+        ctx.textAlign = 'left'; ctx.fillText('program', PAD, ribbonY - 9);
+        ctx.fillStyle = css('--surface') || '#f6f4f9'; ctx.fillRect(PAD, ribbonY, W - 2 * PAD, ribbonH);
+        for (let k = 0; k < N; k++) {
+          const from = toSorted ? k : M[k];
+          const to = toSorted ? M[k] : k;
+          const x = slotX(from + (to - from) * e);
+          ctx.fillStyle = WHEEL[idx[base[k]]].tint;
+          ctx.globalAlpha = 0.9;
+          ctx.fillRect(x, ribbonY, bandW + 0.6, ribbonH);
+          if (bandW >= 15) {
+            ctx.globalAlpha = 1; ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+            ctx.font = `600 ${Math.min(13, bandW * 0.64)}px ui-monospace, monospace`;
+            ctx.fillText(base[k], x + bandW / 2, ribbonY + ribbonH / 2 + 1);
+            ctx.textAlign = 'left';
+          }
+          ctx.globalAlpha = 1;
+        }
+        ctx.strokeStyle = css('--rule') || '#e5e1ea'; ctx.lineWidth = 1;
+        ctx.strokeRect(PAD, ribbonY, W - 2 * PAD, ribbonH);
+        if (e < 1) { raf = requestAnimationFrame(frame); }
+        else { regrouping = false; loadProgram(programFor()); }
+      })(t0);
+    }
+
+    // ---- controls -----------------------------------------------------------
+    $('play').onclick = play;
+    $('step').onclick = step;
+    $('reset').onclick = reset;
+    $('variant').onclick = toggleVariant;
+    $('run').onclick = () => {
+      const raw = $('src').value.toLowerCase().replace(/\s+/g, '');
+      if (!/^[roygbv]+$/.test(raw)) {
+        $('r-dist').textContent = 'invalid input';
+        $('src').style.borderColor = css('--accent-2') || 'crimson';
+        return;
+      }
+      $('src').style.borderColor = '';
+      baseInput = raw;
+      loadProgram(programFor());
+    };
+
+    $('src').value = SAMPLE;
+    window.addEventListener('resize', resize);
+    resize();
+    readout(null);
+  })();
+  </script>
+</body>
+</html>
