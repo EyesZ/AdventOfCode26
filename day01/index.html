@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Day 01 · AoC 2026</title>
+  <link rel="stylesheet" href="../shared/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="site">
+      <a href="../index.html">← all days</a>
+      <a href="https://adventofcode.com/2026/day/1">puzzle</a>
+    </header>
+
+    <h1>Day 01: Frequencies</h1>
+    <p class="lede">Count how often each number appears, then multiply the IDs of the three <b>most</b>
+    frequent (Part 1) and the three <b>least</b> frequent (Part 2).</p>
+
+    <div class="stage">
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="replay">replay</button>
+      <span class="spacer"></span>
+      <label for="speed">speed</label>
+      <input id="speed" type="range" min="0" max="100" value="55">
+    </div>
+
+    <div class="readout">
+      <div><span>numbers</span> <b id="r-total">0</b></div>
+      <div><span>distinct</span> <b id="r-distinct">0</b></div>
+      <div><span>part 1</span> <b id="r-p1">…</b></div>
+      <div><span>part 2</span> <b id="r-p2">…</b></div>
+    </div>
+
+    <details class="input">
+      <summary>use your own input</summary>
+      <textarea id="src" spellcheck="false"></textarea>
+      <button id="run">run with this input</button>
+    </details>
+
+    <section class="notes">
+      <h2>Notes</h2>
+      <p>Each distinct number is a bar; bars are sorted by how often the number appears, tallest on the left.
+      The three tallest (<b class="h1">most frequent</b>) multiply into <b>Part 1</b>; the three shortest
+      (<b class="h2">least frequent</b>) multiply into <b>Part 2</b>. The IDs multiplied are the numbers
+      themselves, not their counts.</p>
+      <p>Paste your own whitespace-separated integers above. (Puzzle name inferred from the solution — rename
+      freely.)</p>
+    </section>
+  </div>
+
+  <style>
+    .notes .h1 { color: var(--accent); }
+    .notes .h2 { color: var(--accent-2); }
+  </style>
+
+  <script>
+  (() => {
+    // Demo input: distinct counts so the top-3 / bottom-3 are unambiguous.
+    const SAMPLE = (() => {
+      const spec = [[12,15],[7,13],[23,11],[4,10],[31,9],[18,8],[9,7],[27,6],[15,5],[2,4],[40,3],[6,2],[33,1]];
+      const out = [];
+      for (const [id, c] of spec) for (let i = 0; i < c; i++) out.push(id);
+      for (let i = out.length - 1, s = 7; i > 0; i--) {        // deterministic shuffle
+        s = (s * 1103515245 + 12345) & 0x7fffffff;
+        const j = s % (i + 1);
+        [out[i], out[j]] = [out[j], out[i]];
+      }
+      return out.join(' ');
+    })();
+
+    const $ = id => document.getElementById(id);
+    const canvas = $('canvas'), ctx = canvas.getContext('2d');
+    const stage = canvas.parentElement;
+    const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+    function build(nums) {
+      const freq = new Map();
+      for (const n of nums) freq.set(n, (freq.get(n) || 0) + 1);
+      const arr = [...freq.entries()].map(([id, count]) => ({ id, count }));
+      arr.sort((a, b) => b.count - a.count || a.id - b.id);   // most frequent first
+      const n = arr.length;
+      const top = arr.slice(0, 3);
+      const bot = arr.slice(Math.max(0, n - 3));
+      const prod = g => g.reduce((p, x) => p * x.id, 1);
+      return {
+        arr, n, total: nums.length,
+        topSet: new Set(arr.slice(0, 3).map((_, i) => i)),
+        botSet: new Set(arr.slice(Math.max(0, n - 3)).map((_, i) => n - Math.min(3, n) + i)),
+        top, bot, p1: n >= 3 ? prod(top) : null, p2: n >= 3 ? prod(bot) : null,
+      };
+    }
+
+    let nums = SAMPLE.trim().split(/\s+/).map(Number);
+    let data = build(nums);
+    let W = 0, H = 0, PAD = 16, mL = 20, mR = 20, mTop = 58, mBot = 46;
+    let t0 = 0, raf = 0, progress = 1;
+
+    function resize() {
+      W = stage.clientWidth;
+      H = Math.max(240, Math.min(320, Math.round(W * 0.42)));
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = W * dpr; canvas.height = H * dpr;
+      canvas.style.height = H + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      draw();
+    }
+
+    function rr(x, y, w, h, r) {
+      r = Math.min(r, w / 2, Math.abs(h) / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+    }
+    const ease = t => 1 - (1 - t) ** 3;
+    const clamp01 = t => t < 0 ? 0 : t > 1 ? 1 : t;
+
+    function draw() {
+      const rule = css('--rule') || '#e5e1ea';
+      const fg = css('--fg') || '#1a1720';
+      const muted = css('--muted') || '#888';
+      const surface = css('--surface') || '#f6f4f9';
+      const accent = css('--accent') || '#6d28d9';
+      const accent2 = css('--accent-2') || '#b5157e';
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+      const { arr, n, topSet, botSet } = data;
+      const baseline = H - mBot;
+      const chartH = baseline - mTop;
+      const plotW = W - mL - mR;
+      const slot = plotW / Math.max(1, n);
+      const barW = Math.max(3, Math.min(slot * 0.68, 46));
+      const maxCount = arr.length ? arr[0].count : 1;
+
+      // baseline
+      ctx.strokeStyle = rule; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(mL, baseline + 0.5); ctx.lineTo(W - mR, baseline + 0.5); ctx.stroke();
+
+      const labelAlpha = clamp01((progress - 0.65) / 0.35);
+
+      for (let i = 0; i < n; i++) {
+        const x = mL + i * slot + (slot - barW) / 2;
+        const full = (arr[i].count / maxCount) * chartH;
+        const bp = clamp01((progress - (i / Math.max(1, n)) * 0.35) / 0.6);
+        const h = full * ease(bp);
+        const y = baseline - h;
+        const isTop = topSet.has(i), isBot = botSet.has(i);
+
+        rr(x, y, barW, h, Math.min(4, barW / 2));
+        if (isTop) ctx.fillStyle = accent;
+        else if (isBot) ctx.fillStyle = accent2;
+        else { ctx.fillStyle = surface; }
+        ctx.fill();
+        if (!isTop && !isBot) { ctx.strokeStyle = rule; ctx.lineWidth = 1; ctx.stroke(); }
+
+        if ((isTop || isBot) && labelAlpha > 0) {
+          ctx.globalAlpha = labelAlpha;
+          ctx.fillStyle = isTop ? accent : accent2;
+          ctx.font = `600 ${Math.min(14, Math.max(10, barW * 0.5))}px ui-monospace, Menlo, monospace`;
+          ctx.fillText(arr[i].id, x + barW / 2, y - 11);
+          ctx.fillStyle = muted;
+          ctx.font = `10px ui-monospace, monospace`;
+          ctx.fillText('×' + arr[i].count, x + barW / 2, baseline + 13);
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      // group captions
+      ctx.globalAlpha = labelAlpha;
+      ctx.font = `600 12px ui-monospace, monospace`;
+      ctx.textAlign = 'left';
+      ctx.fillStyle = accent;
+      ctx.fillText('most frequent · Part 1', mL, mTop - 28);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = accent2;
+      ctx.fillText('least frequent · Part 2', W - mR, mTop - 28);
+      ctx.globalAlpha = 1;
+    }
+
+    function readout() {
+      $('r-total').textContent = data.total;
+      $('r-distinct').textContent = data.n;
+      const fmt = (g, p) => g.length < 3 ? '—' : g.map(x => x.id).join(' · ') + ' = ' + p;
+      $('r-p1').textContent = data.p1 == null ? '—' : fmt(data.top, data.p1);
+      $('r-p2').textContent = data.p2 == null ? '—' : fmt(data.bot, data.p2);
+    }
+
+    function animate() {
+      cancelAnimationFrame(raf);
+      const dur = 500 + (100 - +$('speed').value) * 12;   // ~500ms fast … ~1700ms slow
+      t0 = performance.now();
+      (function frame(now) {
+        progress = clamp01((now - t0) / dur);
+        draw();
+        if (progress < 1) raf = requestAnimationFrame(frame);
+      })(t0);
+    }
+
+    $('replay').onclick = animate;
+    $('run').onclick = () => {
+      const toks = $('src').value.trim().split(/\s+/).filter(Boolean);
+      if (!toks.length || !toks.every(t => /^-?\d+$/.test(t))) {
+        $('r-p1').textContent = 'invalid input';
+        $('src').style.borderColor = css('--accent-2') || 'crimson';
+        return;
+      }
+      $('src').style.borderColor = '';
+      nums = toks.map(Number);
+      data = build(nums);
+      readout();
+      animate();
+    };
+
+    $('src').value = SAMPLE;
+    window.addEventListener('resize', () => { resize(); });
+    resize();
+    readout();
+    animate();
+  })();
+  </script>
+</body>
+</html>
