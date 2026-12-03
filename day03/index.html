@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Day 03 · AoC 2026</title>
+  <link rel="stylesheet" href="../shared/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="site">
+      <a href="../index.html">← all days</a>
+      <a href="https://adventofcode.com/2026/day/3">puzzle</a>
+    </header>
+
+    <h1>Day 03: Foggy Forest</h1>
+    <p class="lede">The map is a forest: each <code>#</code> is a tree. Count every square whose four
+    corners are trees — first the <b>axis-aligned</b> ones (Part 1), then squares at <b>any rotation</b>
+    (Part 2). Hit <b>play</b> to watch them get found.</p>
+
+    <div class="stage">
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="play">play</button>
+      <button id="step">step</button>
+      <button id="reset">reset</button>
+      <button id="variant">squares: aligned</button>
+      <span class="spacer"></span>
+      <label for="speed">speed</label>
+      <input id="speed" type="range" min="0" max="100" value="55">
+    </div>
+
+    <div class="readout">
+      <div><span>grid</span> <b id="r-grid">0 × 0</b></div>
+      <div><span>trees</span> <b id="r-trees">0</b></div>
+      <div><span>squares</span> <b id="r-squares">0 / 0</b></div>
+      <div><span>mode</span> <b id="r-mode">aligned</b></div>
+    </div>
+
+    <details class="input">
+      <summary>use your own input</summary>
+      <textarea id="src" spellcheck="false"></textarea>
+      <button id="run">run with this input</button>
+    </details>
+
+    <section class="notes">
+      <h2>Notes</h2>
+      <p>Each tree is a dot; ground is faint. A square is four trees sitting at its corners.
+      <b>Part 1</b> counts only <b>axis-aligned</b> squares — sides parallel to the grid, found by
+      pairing two rows and looking for columns the right distance apart in both.</p>
+      <p><b>Part 2</b> drops that restriction: the square may be <b>tilted</b>. Take the vector between
+      two trees as one edge, rotate it 90° to place the other two corners, and check those are trees
+      too. Every real square shows up four times this way (once starting from each corner), so the raw
+      hits are divided by 4 — the toggle lights up the tilted <b>diamonds</b>.</p>
+      <p>This 7×7 lattice holds <b>14</b> axis-aligned squares and <b>20</b> in total; the 6 extra are
+      diamonds. Paste your own map above (just <code>#</code> and <code>.</code>).</p>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    const SAMPLE = '#.#.#.#\n.......\n#.#.#.#\n.......\n#.#.#.#\n.......\n#.#.#.#';
+
+    const $ = id => document.getElementById(id);
+    const canvas = $('canvas'), ctx = canvas.getContext('2d');
+    const stage = canvas.parentElement;
+    const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+    // Find every square whose 4 corners are trees, de-duplicated.
+    // Edge A->B = (dr,dc); perp = (-dc,dr) places D=A+perp, C=B+perp.
+    // key = the 4 corners sorted, so each square is kept once. order = A,B,C,D
+    // walks the boundary (no bowtie). aligned = axis-parallel edge.
+    function findSquares(grid) {
+      const R = grid.length, C = R ? grid[0].length : 0;
+      const trees = [];
+      for (let r = 0; r < R; r++)
+        for (let c = 0; c < C; c++)
+          if (grid[r][c] === '#') trees.push([r, c]);
+      const isTree = (r, c) => r >= 0 && r < R && c >= 0 && c < C && grid[r][c] === '#';
+
+      const seen = new Set(), out = [];
+      for (const [ar, ac] of trees)
+        for (const [br, bc] of trees) {
+          if (ar === br && ac === bc) continue;
+          const dr = br - ar, dc = bc - ac;
+          const Dr = ar - dc, Dc = ac + dr;
+          const Cr = br - dc, Cc = bc + dr;
+          if (!isTree(Dr, Dc) || !isTree(Cr, Cc)) continue;
+          const pts = [[ar, ac], [br, bc], [Cr, Cc], [Dr, Dc]];
+          const key = [...pts].sort((p, q) => p[0] - q[0] || p[1] - q[1]).join(';');
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({ order: pts, aligned: dr === 0 || dc === 0 });
+        }
+      // axis-aligned first, so revealing in order grows Part 1 then the diamonds
+      out.sort((a, b) => (b.aligned - a.aligned));
+      return { R, C, trees, squares: out };
+    }
+
+    // ---- state --------------------------------------------------------------
+    let grid = SAMPLE.split('\n');
+    let model = findSquares(grid);
+    let variant = 'aligned';              // 'aligned' | 'all'
+    let prog = 0;                          // 0..1 reveal progress for the active list
+    let playing = false, raf = 0, t0 = 0, progAtPlay = 0;
+
+    const activeList = () => variant === 'all'
+      ? model.squares : model.squares.filter(s => s.aligned);
+    const shownOf = (total) => Math.min(total, Math.floor(prog * total + 1e-9));
+
+    // ---- geometry -----------------------------------------------------------
+    const PAD = 16, MAXCELL = 54, MAXH = 520;
+    let W = 0, H = 0, cell = 0, originX = 0;
+
+    function resize() {
+      W = stage.clientWidth;
+      const C = Math.max(1, model.C), R = Math.max(1, model.R);
+      cell = Math.max(2, Math.min(MAXCELL, (W - 2 * PAD) / C, (MAXH - 2 * PAD) / R));
+      H = Math.round(R * cell + 2 * PAD);
+      originX = (W - C * cell) / 2;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = W * dpr; canvas.height = H * dpr;
+      canvas.style.height = H + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      draw();
+    }
+    const gx = c => originX + c * cell + cell / 2;
+    const gy = r => PAD + r * cell + cell / 2;
+
+    // ---- drawing ------------------------------------------------------------
+    function poly(pts) {
+      ctx.beginPath();
+      ctx.moveTo(gx(pts[0][1]), gy(pts[0][0]));
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(gx(pts[i][1]), gy(pts[i][0]));
+      ctx.closePath();
+    }
+
+    function draw() {
+      const rule = css('--rule') || '#e5e1ea';
+      const muted = css('--muted') || '#888';
+      const accent = css('--accent') || '#6d28d9';
+      const accent2 = css('--accent-2') || '#b5157e';
+      const surface = css('--surface') || '#f6f4f9';
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const list = activeList();
+      const total = list.length;
+      const shown = shownOf(total);
+      const treeR = Math.max(1.4, cell * 0.17);
+      const groundR = Math.max(0.6, cell * 0.06);
+
+      // dots: ground faint, trees solid
+      const treeSet = new Set(model.trees.map(([r, c]) => r + ',' + c));
+      for (let r = 0; r < model.R; r++)
+        for (let c = 0; c < model.C; c++) {
+          const isTree = treeSet.has(r + ',' + c);
+          ctx.beginPath();
+          ctx.arc(gx(c), gy(r), isTree ? treeR : groundR, 0, 7);
+          if (isTree) { ctx.fillStyle = accent; ctx.globalAlpha = 0.9; }
+          else { ctx.fillStyle = muted; ctx.globalAlpha = 0.28; }
+          ctx.fill();
+        }
+      ctx.globalAlpha = 1;
+
+      // revealed squares (all but the latest) — faint outlines
+      ctx.lineWidth = 1.5; ctx.lineJoin = 'round';
+      for (let i = 0; i < shown - 1; i++) {
+        poly(list[i].order);
+        ctx.strokeStyle = list[i].aligned ? accent : accent2;
+        ctx.globalAlpha = 0.33; ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      // the latest square — bold outline + ringed corners
+      if (shown > 0) {
+        const s = list[shown - 1];
+        poly(s.order);
+        ctx.fillStyle = s.aligned ? accent : accent2;
+        ctx.globalAlpha = 0.1; ctx.fill(); ctx.globalAlpha = 1;
+        ctx.strokeStyle = s.aligned ? accent : accent2; ctx.lineWidth = 2.5; ctx.stroke();
+        for (const [r, c] of s.order) {
+          ctx.beginPath(); ctx.arc(gx(c), gy(r), treeR + 3, 0, 7);
+          ctx.strokeStyle = accent2; ctx.lineWidth = 2; ctx.stroke();
+        }
+      }
+
+      // frame around the stage content
+      ctx.strokeStyle = rule; ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+
+      readout(total, shown);
+    }
+
+    function readout(total, shown) {
+      $('r-grid').textContent = `${model.R} × ${model.C}`;
+      $('r-trees').textContent = model.trees.length;
+      $('r-squares').textContent = `${shown} / ${total}`;
+      $('r-mode').textContent = variant === 'all' ? 'all rotations' : 'axis-aligned';
+    }
+
+    // ---- animation ----------------------------------------------------------
+    const durMs = () => 900 + (100 - +$('speed').value) * 60;   // ~900ms fast … ~6.9s slow
+
+    function setPlay(on) { playing = on; $('play').textContent = on ? 'pause' : 'play'; }
+
+    function play() {
+      if (playing) { setPlay(false); cancelAnimationFrame(raf); return; }
+      if (prog >= 1) prog = 0;              // replay from the start
+      setPlay(true);
+      progAtPlay = prog; t0 = performance.now();
+      const span = 1 - progAtPlay, dur = Math.max(1, durMs() * span);
+      (function frame(now) {
+        if (!playing) return;
+        prog = Math.min(1, progAtPlay + (now - t0) / dur);
+        draw();
+        if (prog < 1) raf = requestAnimationFrame(frame);
+        else setPlay(false);
+      })(t0);
+    }
+
+    function step() {
+      if (playing) return;
+      const total = activeList().length;
+      if (!total) return;
+      prog = Math.min(1, (shownOf(total) + 1) / total);
+      draw();
+    }
+
+    function reset() {
+      setPlay(false); cancelAnimationFrame(raf);
+      prog = 0; draw();
+    }
+
+    function toggleVariant() {
+      variant = variant === 'aligned' ? 'all' : 'aligned';
+      $('variant').textContent = 'squares: ' + variant;
+      reset();
+    }
+
+    function load(text) {
+      grid = text.replace(/\r/g, '').split('\n').filter(l => l.length);
+      const w = Math.max(...grid.map(l => l.length));
+      grid = grid.map(l => l.padEnd(w, '.'));          // ragged lines → rectangle
+      model = findSquares(grid);
+      setPlay(false); cancelAnimationFrame(raf);
+      prog = 0;
+      resize();
+    }
+
+    // ---- controls -----------------------------------------------------------
+    $('play').onclick = play;
+    $('step').onclick = step;
+    $('reset').onclick = reset;
+    $('variant').onclick = toggleVariant;
+    $('run').onclick = () => {
+      const raw = $('src').value;
+      if (!/[#]/.test(raw) || !/^[#.\s]+$/.test(raw)) {
+        $('r-squares').textContent = 'invalid input';
+        $('src').style.borderColor = css('--accent-2') || 'crimson';
+        return;
+      }
+      $('src').style.borderColor = '';
+      load(raw);
+    };
+
+    $('src').value = SAMPLE;
+    window.addEventListener('resize', resize);
+    resize();
+  })();
+  </script>
+</body>
+</html>
