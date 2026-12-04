@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Day 04 · AoC 2026</title>
+  <link rel="stylesheet" href="../shared/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="site">
+      <a href="../index.html">← all days</a>
+      <a href="https://adventofcode.com/2026/day/4">puzzle</a>
+    </header>
+
+    <h1>Day 04: Perilous Pier</h1>
+    <p class="lede">A damaged barcode of six colors (<code>r o y g b v</code>) with unreadable
+    <code>?</code> spots. The printer repeats a short list of <b>instructions</b> to fill the whole
+    length, so position <i>i</i> always gets instruction <i>i&nbsp;mod&nbsp;L</i>. Fold the barcode into
+    <b>L-wide rows</b> and each <b>column</b> becomes one instruction slot. The shortest <b>L</b> where
+    every column holds a single color is the answer. Hit <b>play</b> to sweep L upward.</p>
+
+    <div class="stage">
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="play">play</button>
+      <button id="step">step</button>
+      <button id="reset">reset</button>
+      <button id="variant">barcode: joined</button>
+      <span class="spacer"></span>
+      <label for="speed">speed</label>
+      <input id="speed" type="range" min="0" max="100" value="55">
+    </div>
+
+    <div class="readout">
+      <div><span>mode</span> <b id="r-mode">joined</b></div>
+      <div><span>barcode</span> <b id="r-bar">—</b></div>
+      <div><span>period L</span> <b id="r-l">1</b></div>
+      <div><span>total</span> <b id="r-total">…</b></div>
+    </div>
+
+    <details class="input">
+      <summary>use your own input</summary>
+      <textarea id="src" spellcheck="false"></textarea>
+      <button id="run">run with this input</button>
+    </details>
+
+    <section class="notes">
+      <h2>Notes</h2>
+      <p>The printer charges per instruction, repeating the list until the barcode is long enough. So the
+      produced color at position <i>i</i> is <code>instr[i&nbsp;mod&nbsp;L]</code>: every position whose
+      index shares a remainder mod <b>L</b> must end up the same color. Writing the barcode out in rows of
+      width <b>L</b> lines those positions up into <b>columns</b> — a column is one instruction slot.</p>
+      <p>A column is fine if all its <i>known</i> colors agree (<code>?</code> cells are free). If two
+      different colors land in one column it flashes as a <b>conflict</b> (a <code>✕</code> on the
+      slot above). The answer is the smallest L with <b>no conflicting column</b>; that top row is a valid
+      instruction list (free slots can be anything). Because <code>?</code> breaks transitivity, this is
+      <i>not</i> ordinary string periodicity — it's "every column monochromatic", not "neighbors match".</p>
+      <p><b>Joined</b> is Part 2: all input lines concatenated into one giant barcode (the newlines were
+      spurious). <b>Per-line</b> is Part 1: each line solved on its own, the periods summed. The sample
+      below folds to <b>16</b> joined and sums to <b>31</b> per line. Paste your own (just
+      <code>r o y g b v ?</code> and newlines).</p>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    const SAMPLE = [
+      'rro??', '?g', '?g???', '??r?????', '??g?', '??', 'yy?v?o',
+      '???v', 'b?g??', '?y??v?or', '????r?o', '??', '?????', '?r??v?r'
+    ].join('\n');
+
+    const COLOR = { r:'#e23b3b', o:'#ee8a2e', y:'#d8b11e', g:'#35a65a', b:'#3a74e0', v:'#9a5be0' };
+
+    const $ = id => document.getElementById(id);
+    const canvas = $('canvas'), ctx = canvas.getContext('2d');
+    const stage = canvas.parentElement;
+    const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+    // Fold bc into rows of width L; report each column's resolved color and
+    // whether it holds two different known colors (a conflict). '?' is free.
+    function foldInfo(bc, L) {
+      const n = bc.length, rows = Math.ceil(n / L), cols = [];
+      for (let c = 0; c < L; c++) {
+        let color = null, conflict = false;
+        for (let i = c; i < n; i += L) {
+          const ch = bc[i];
+          if (ch === '?') continue;
+          if (color === null) color = ch;
+          else if (color !== ch) conflict = true;
+        }
+        cols.push({ color, conflict });
+      }
+      return { rows, cols, ok: cols.every(c => !c.conflict) };
+    }
+
+    // Smallest L whose fold has no conflicting column (L === n always works).
+    function answerOf(bc) {
+      const n = bc.length;
+      for (let L = 1; L <= n; L++) if (foldInfo(bc, L).ok) return L;
+      return n;
+    }
+
+    // ---- model & timeline ---------------------------------------------------
+    let lines = SAMPLE.split('\n').filter(l => l.length);
+    let mode = 'joined';                   // 'joined' | 'perline'
+    let subjects = [], answers = [];
+    let si = 0, curL = 1;                  // which subject, which candidate L
+    let playing = false, raf = 0, last = 0, acc = 0;
+
+    function rebuild() {
+      subjects = mode === 'joined' ? [lines.join('')] : lines.slice();
+      answers = subjects.map(answerOf);
+      si = 0; curL = 1;
+    }
+    const finished = () => si === subjects.length - 1 && curL === answers[si];
+
+    // Advance one L-step (or hop to the next subject). false if nothing left.
+    function stepOnce() {
+      if (curL < answers[si]) { curL++; return true; }
+      if (si < subjects.length - 1) { si++; curL = 1; return true; }
+      return false;
+    }
+
+    // Running total: finished subjects' periods, plus the current if solved.
+    function total() {
+      let t = 0;
+      for (let k = 0; k < si; k++) t += answers[k];
+      if (curL === answers[si]) t += answers[si];
+      return t;
+    }
+
+    // ---- geometry -----------------------------------------------------------
+    const PAD = 16, MAXCELL = 46, MAXH = 520, GAP = 0.55;  // GAP = header↔grid, in cells
+    let W = 0, H = 0, cell = 0, originX = 0, gridY = 0;
+
+    function layout() {
+      const bc = subjects[si], info = foldInfo(bc, curL);
+      const cols = curL, rows = info.rows;
+      W = stage.clientWidth;
+      cell = Math.max(2, Math.min(MAXCELL, (W - 2 * PAD) / cols, (MAXH - 2 * PAD) / (rows + 1 + GAP)));
+      const gridW = cols * cell;
+      originX = Math.round((W - gridW) / 2);
+      gridY = Math.round(PAD + cell + GAP * cell);
+      H = Math.round(gridY + rows * cell + PAD);
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = W * dpr; canvas.height = H * dpr;
+      canvas.style.height = H + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return info;
+    }
+
+    function roundRect(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+    }
+
+    // ---- drawing ------------------------------------------------------------
+    function draw() {
+      const info = layout();
+      const bc = subjects[si], n = bc.length, cols = curL, rows = info.rows, ok = info.ok;
+      const rule = css('--rule'), muted = css('--muted'), accent = css('--accent'),
+            accent2 = css('--accent-2'), bg = css('--bg');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const inset = Math.max(0.5, cell * 0.07);
+      const rad = Math.min(5, cell * 0.18);
+      const glyphs = cell >= 13;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.font = `600 ${Math.round(cell * 0.46)}px ${css('--font-mono') || 'monospace'}`;
+
+      const cx = c => originX + c * cell, cyGrid = r => gridY + r * cell;
+
+      // faint red wash down any conflicting column
+      for (let c = 0; c < cols; c++) if (info.cols[c].conflict) {
+        ctx.fillStyle = accent2; ctx.globalAlpha = 0.1;
+        ctx.fillRect(cx(c), gridY, cell, rows * cell);
+      }
+      ctx.globalAlpha = 1;
+
+      // header = the candidate instruction list (one cell per column)
+      for (let c = 0; c < cols; c++) {
+        const col = info.cols[c];
+        const x = cx(c) + inset, y = PAD + inset, s = cell - 2 * inset;
+        roundRect(x, y, s, s, rad);
+        if (col.conflict) {
+          ctx.strokeStyle = accent2; ctx.lineWidth = 1.5; ctx.stroke();
+          if (glyphs) { ctx.fillStyle = accent2; ctx.fillText('✕', cx(c) + cell / 2, PAD + cell / 2); }
+        } else if (col.color) {
+          ctx.fillStyle = COLOR[col.color]; ctx.globalAlpha = ok ? 1 : 0.9; ctx.fill(); ctx.globalAlpha = 1;
+          if (ok) { ctx.strokeStyle = accent; ctx.lineWidth = 2; ctx.stroke(); }
+        } else {                                   // free slot (only '?' seen)
+          ctx.strokeStyle = muted; ctx.globalAlpha = 0.5; ctx.setLineDash([2, 2]);
+          ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+          if (glyphs) { ctx.fillStyle = muted; ctx.globalAlpha = 0.6; ctx.fillText('·', cx(c) + cell / 2, PAD + cell / 2); ctx.globalAlpha = 1; }
+        }
+      }
+
+      // the folded grid
+      for (let r = 0; r < rows; r++)
+        for (let c = 0; c < cols; c++) {
+          const i = r * cols + c;
+          if (i >= n) continue;
+          const ch = bc[i], x = cx(c) + inset, y = cyGrid(r) + inset, s = cell - 2 * inset;
+          roundRect(x, y, s, s, rad);
+          if (ch === '?') {
+            ctx.strokeStyle = muted; ctx.globalAlpha = 0.4; ctx.setLineDash([2, 2]);
+            ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+            if (glyphs) { ctx.fillStyle = muted; ctx.globalAlpha = 0.55; ctx.fillText('?', cx(c) + cell / 2, cyGrid(r) + cell / 2); ctx.globalAlpha = 1; }
+          } else {
+            ctx.fillStyle = COLOR[ch]; ctx.globalAlpha = info.cols[c].conflict ? 0.95 : 0.85; ctx.fill(); ctx.globalAlpha = 1;
+          }
+        }
+
+      // frame
+      ctx.strokeStyle = rule; ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+
+      readout(ok);
+    }
+
+    function readout(ok) {
+      $('r-mode').textContent = mode === 'joined' ? 'joined (Part 2)' : 'per-line (Part 1)';
+      $('r-bar').textContent = mode === 'joined'
+        ? `len ${subjects[si].length}`
+        : `${si + 1} / ${subjects.length} · len ${subjects[si].length}`;
+      $('r-l').textContent = ok ? `${curL} ✓` : `${curL}`;
+      $('r-total').textContent = finished() || mode === 'perline' ? total() : (ok ? curL : '…');
+    }
+
+    // ---- animation ----------------------------------------------------------
+    const stepMs = () => 110 + (100 - +$('speed').value) * 18;   // ~110ms fast … ~1.9s slow
+    function setPlay(on) { playing = on; $('play').textContent = on ? 'pause' : 'play'; }
+
+    function play() {
+      if (playing) { setPlay(false); cancelAnimationFrame(raf); return; }
+      if (finished()) { si = 0; curL = 1; }                      // replay
+      setPlay(true); last = performance.now(); acc = 0;
+      (function frame(now) {
+        if (!playing) return;
+        acc += now - last; last = now;
+        while (acc >= stepMs()) { acc -= stepMs(); if (!stepOnce()) break; }
+        draw();
+        if (finished()) setPlay(false); else raf = requestAnimationFrame(frame);
+      })(last);
+    }
+
+    function step() { if (playing || finished()) return; stepOnce(); draw(); }
+    function reset() { setPlay(false); cancelAnimationFrame(raf); si = 0; curL = 1; draw(); }
+
+    function toggleVariant() {
+      mode = mode === 'joined' ? 'perline' : 'joined';
+      $('variant').textContent = 'barcode: ' + mode;
+      setPlay(false); cancelAnimationFrame(raf);
+      rebuild(); draw();
+    }
+
+    function load(text) {
+      lines = text.replace(/\r/g, '').split('\n').filter(l => l.length);
+      setPlay(false); cancelAnimationFrame(raf);
+      rebuild(); draw();
+    }
+
+    // ---- controls -----------------------------------------------------------
+    $('play').onclick = play;
+    $('step').onclick = step;
+    $('reset').onclick = reset;
+    $('variant').onclick = toggleVariant;
+    $('run').onclick = () => {
+      const raw = $('src').value;
+      if (!/[roygbv]/.test(raw) || !/^[roygbv?\s]+$/.test(raw)) {
+        $('r-total').textContent = 'invalid input';
+        $('src').style.borderColor = css('--accent-2') || 'crimson';
+        return;
+      }
+      $('src').style.borderColor = '';
+      load(raw);
+    };
+
+    $('src').value = SAMPLE;
+    rebuild();
+    window.addEventListener('resize', draw);
+    draw();
+  })();
+  </script>
+</body>
+</html>
