@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Day 05 · AoC 2026</title>
+  <link rel="stylesheet" href="../shared/style.css">
+  <style>
+    :root { --ramp-end: #d97706; }
+    @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ramp-end: #f5b14a; } }
+    .stage { position: relative; }
+    .keys {
+      display: flex; flex-wrap: wrap; gap: var(--s-2);
+      padding: var(--s-3) var(--s-4) 0;
+      font-family: var(--font-mono); font-size: 0.8125rem;
+    }
+    .key {
+      display: inline-flex; align-items: baseline; gap: var(--s-2);
+      padding: 2px var(--s-2);
+      border: 1px solid var(--rule); border-bottom-width: 3px; border-radius: var(--r-sm);
+      background: var(--bg);
+      transition: border-color 120ms, transform 120ms;
+    }
+    .key b { font-weight: 600; }
+    .key i { font-style: normal; color: var(--muted); min-width: 2.5ch; }
+    .key.hit i { color: var(--accent); }
+    .key.on { border-color: var(--accent-2); transform: translateY(1px); }
+    .tip {
+      position: absolute; pointer-events: none; display: none;
+      max-width: 22rem;
+      padding: var(--s-1) var(--s-2);
+      font: 0.75rem/1.4 var(--font-mono);
+      background: var(--bg); color: var(--fg);
+      border: 1px solid var(--rule); border-radius: var(--r-sm);
+      box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
+      word-break: break-all;
+    }
+    .tip span { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="site">
+      <a href="../index.html">← all days</a>
+      <a href="https://adventofcode.com/2026/day/5">puzzle</a>
+    </header>
+
+    <h1>Day 05: Rhythmic Factory</h1>
+    <p class="lede">A fancy microwave with odd buttons: append, multiply, divide, digit swaps,
+    <code>oct</code>, <code>bksp</code>. The display shows at most four digits, so every possible
+    value fits in this <b>100&times;100 grid</b> (row = hundreds, column = last two digits, 0 in the
+    top-left). Starting from 0, each <b>wave</b> lights up the numbers that need one more press to reach.
+    Hit <b>play</b> to watch them spread, and hover a cell to see how to reach it.</p>
+
+    <div class="stage">
+      <div class="keys" id="keys"></div>
+      <canvas id="canvas"></canvas>
+      <div class="tip" id="tip"></div>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="play">play</button>
+      <button id="step">step</button>
+      <button id="reset">reset</button>
+      <button id="variant">part 2: ≤ 4 digits</button>
+      <span class="spacer"></span>
+      <label for="speed">speed</label>
+      <input id="speed" type="range" min="0" max="100" value="55">
+    </div>
+
+    <div class="readout">
+      <div><span>mode</span> <b id="r-mode">—</b></div>
+      <div><span>wave</span> <b id="r-wave">0</b></div>
+      <div><span>reached</span> <b id="r-count">1</b></div>
+      <div id="r-off-wrap"><span>off-screen</span> <b id="r-off">0</b></div>
+      <div><span>sum</span> <b id="r-sum">0</b></div>
+    </div>
+
+    <details class="input">
+      <summary>use your own input</summary>
+      <textarea id="src" spellcheck="false"></textarea>
+      <button id="run">run with this input</button>
+    </details>
+
+    <section class="notes">
+      <h2>Notes</h2>
+      <p>Each number is a state and each button is an edge, so the search is a breadth-first search
+      starting at <code>0</code>. Wave <i>k</i> is every number whose <b>shortest</b> press sequence
+      has length <i>k</i>. Only numbers that are new in a wave need to be expanded next time, because
+      anything seen earlier was already expanded with more presses left. The colour shifts from violet
+      (early waves) through magenta to amber (late waves). The bar chart under the grid shows how many new numbers
+      each wave found.</p>
+      <p><b>Part 1</b> stops after three presses and has no digit limit. Numbers above 9999 don't
+      fit on the grid, so they're counted as <i>off-screen</i> but still added to the sum.
+      <b>Part 2</b> presses forever, but a press that would show more than four digits does nothing.
+      That leaves at most 10,000 states, so the flood always stops. The answer is the sum of every
+      lit cell.</p>
+      <p>The sample uses the example buttons <code>[9] [*9] [/2] [1-&gt;9] [oct] [bksp]</code>:
+      <b>4268</b> for Part 1 and <b>35332647</b> for Part 2. Hover a cell to see its shortest press
+      sequence; the faint outlines show where one more press of each button would take it. Paste
+      your own buttons below (space-separated, in brackets).</p>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    const SAMPLE = '[9] [*9] [/2] [1->9] [oct] [bksp]';
+    const GRID_LIMIT = 9999n;
+
+    const $ = id => document.getElementById(id);
+    const canvas = $('canvas'), ctx = canvas.getContext('2d');
+    const stage = canvas.parentElement;
+    const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+    // ---- solver (port of day05.cpp, in BigInt) -----------------------------
+    const BUTTON_RE = /^(\d+|\*\d+|\/\d+|\d+->\d+|oct|bksp)$/;
+    const parseButtons = text => [...text.matchAll(/\[([^\]]*)\]/g)].map(m => m[1].trim());
+
+    // Value of a decimal string, or null if it exceeds limit (null limit = none).
+    function fromDigits(s, limit) {
+      const v = BigInt(s);
+      return limit !== null && v > limit ? null : v;
+    }
+
+    // Result of pressing button b on n, or null if the button does nothing (too many digits).
+    function press(b, n, limit) {
+      if (b === 'bksp') return n / 10n;
+      if (b === 'oct') return fromDigits(n.toString(8), limit);
+      const arrow = b.indexOf('->');
+      if (arrow >= 0) {
+        const A = b.slice(0, arrow), B = b.slice(arrow + 2);
+        return fromDigits(n.toString().split(A).join(B) || '0', limit);
+      }
+      if (b[0] === '*') {
+        const v = n * BigInt(b.slice(1));
+        return limit !== null && v > limit ? null : v;
+      }
+      if (b[0] === '/') { const d = BigInt(b.slice(1)); return d === 0n ? n : n / d; }
+      return fromDigits(n === 0n ? b : n.toString() + b, limit);   // append
+    }
+
+    // Breadth-first flood from 0. Every node records its wave, parent and the button that found it.
+    function solve(buttons, presses, limit) {
+      const nodes = new Map([['0', { v: 0n, wave: 0, parent: null, btn: -1 }]]);
+      const waves = [['0']], perBtn = [buttons.map(() => 0)];
+      let frontier = ['0'];
+      for (let w = 1; frontier.length && (presses < 0 || w <= presses); w++) {
+        const next = [], counts = buttons.map(() => 0);
+        for (const key of frontier) {
+          const n = nodes.get(key).v;
+          buttons.forEach((b, bi) => {
+            const r = press(b, n, limit);
+            if (r === null) return;
+            const k = r.toString();
+            if (nodes.has(k)) return;
+            nodes.set(k, { v: r, wave: w, parent: key, btn: bi });
+            next.push(k); counts[bi]++;
+          });
+        }
+        if (!next.length) break;
+        waves.push(next); perBtn.push(counts);
+        frontier = next;
+      }
+      // cumulative stats per wave
+      const cum = []; let sum = 0n, count = 0, off = 0;
+      for (const wv of waves) {
+        for (const k of wv) { const v = nodes.get(k).v; sum += v; count++; if (v > GRID_LIMIT) off++; }
+        cum.push({ sum, count, off });
+      }
+      // grid lookup: value (0..9999) -> wave
+      const gridWave = new Int16Array(10000).fill(-1);
+      for (const [, nd] of nodes) if (nd.v <= GRID_LIMIT) gridWave[Number(nd.v)] = nd.wave;
+      return { nodes, waves, perBtn, cum, gridWave };
+    }
+
+    function pathTo(sol, key) {
+      const seq = [];
+      for (let nd = sol.nodes.get(key); nd && nd.btn >= 0; nd = sol.nodes.get(nd.parent)) seq.push(buttons[nd.btn]);
+      return seq.reverse();
+    }
+
+    // ---- model & timeline ---------------------------------------------------
+    let buttons = parseButtons(SAMPLE);
+    let part = 2, sol = null;
+    let curWave = 0, fade = 1;            // revealed waves 0..curWave; fade = progress of curWave
+    let playing = false, raf = 0, last = 0;
+    let hover = -1;                        // hovered grid value
+
+    const limitOf = () => part === 2 ? GRID_LIMIT : null;
+    function rebuild() {
+      sol = solve(buttons, part === 1 ? 3 : -1, limitOf());
+      curWave = 0; fade = 1;
+      buildKeys();
+    }
+    const maxWave = () => sol.waves.length - 1;
+    const finished = () => curWave === maxWave() && fade >= 1;
+
+    // ---- colour helpers -----------------------------------------------------
+    function rgb(hex) {
+      const h = hex.replace('#', '');
+      const f = h.length === 3 ? h.split('').map(c => c + c).join('') : h;
+      return [0, 2, 4].map(i => parseInt(f.slice(i, i + 2), 16));
+    }
+    function ramp(w) {
+      if (w === 0) return css('--fg');
+      // three stops: violet (first wave) -> magenta -> amber (last wave)
+      const stops = ['--accent', '--accent-2', '--ramp-end'].map(v => rgb(css(v)));
+      const t = maxWave() <= 1 ? 0 : (w - 1) / (maxWave() - 1);
+      const seg = Math.min(1, Math.floor(t * 2)), u = t * 2 - seg;
+      const a = stops[seg], b = stops[seg + 1];
+      const c = a.map((x, i) => Math.round(x + (b[i] - x) * u));
+      return `rgb(${c[0]},${c[1]},${c[2]})`;
+    }
+
+    // ---- geometry -----------------------------------------------------------
+    const PAD = 16, LBL = 40, MAXCELL = 6.4, CHART = 54;
+    let W = 0, H = 0, cell = 0, gx = 0, gy = 0, chartY = 0;
+
+    function layout() {
+      W = stage.clientWidth;
+      cell = Math.max(2.4, Math.min(MAXCELL, (W - LBL - 2 * PAD) / 100));
+      const gridW = 100 * cell;
+      gx = Math.round((W - LBL - gridW) / 2 + LBL);
+      gy = PAD;
+      chartY = gy + gridW + PAD + 6;
+      H = Math.round(chartY + CHART + 18 + PAD);
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = W * dpr; canvas.height = H * dpr;
+      canvas.style.height = H + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    // ---- drawing ------------------------------------------------------------
+    function draw() {
+      layout();
+      const rule = css('--rule'), muted = css('--muted'), bg = css('--bg'),
+            fg = css('--fg'), accent2 = css('--accent-2');
+      const mono = css('--font-mono') || 'monospace';
+      const gridW = 100 * cell;
+      ctx.clearRect(0, 0, W, H);
+
+      // board
+      ctx.fillStyle = bg; ctx.fillRect(gx, gy, gridW, gridW);
+      ctx.strokeStyle = rule; ctx.lineWidth = 1;
+      for (let i = 0; i <= 10; i++) {
+        const p = Math.round(i * 10 * cell) + 0.5;
+        ctx.beginPath(); ctx.moveTo(gx + p, gy); ctx.lineTo(gx + p, gy + gridW); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(gx, gy + p); ctx.lineTo(gx + gridW, gy + p); ctx.stroke();
+      }
+      ctx.fillStyle = muted; ctx.font = `11px ${mono}`;
+      ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      for (let i = 0; i < 10; i++) ctx.fillText(String(i * 1000), gx - 6, gy + (i * 10 + 0.5) * cell);
+
+      // cells, batched by wave so each colour is set once
+      const colours = sol.waves.map((_, w) => ramp(w));
+      const gw = sol.gridWave, s = cell > 4 ? cell - 1 : cell;
+      for (let w = 0; w <= curWave; w++) {
+        ctx.fillStyle = colours[w];
+        ctx.globalAlpha = w === curWave ? fade : 1;
+        for (const k of sol.waves[w]) {
+          const nd = sol.nodes.get(k);
+          if (nd.v > GRID_LIMIT) continue;
+          const n = Number(nd.v);
+          ctx.fillRect(gx + (n % 100) * cell + 0.5, gy + Math.floor(n / 100) * cell + 0.5, s, s);
+        }
+      }
+      ctx.globalAlpha = 1;
+
+      // hover: the cell itself plus its one-press neighbours
+      if (hover >= 0) {
+        const reached = gw[hover] >= 0 && gw[hover] <= curWave;
+        if (reached) {
+          ctx.strokeStyle = accent2; ctx.lineWidth = 1.25; ctx.globalAlpha = 0.8;
+          for (const b of buttons) {
+            const r = press(b, BigInt(hover), limitOf());
+            if (r === null || r > GRID_LIMIT || Number(r) === hover) continue;
+            const m = Number(r);
+            ctx.strokeRect(gx + (m % 100) * cell - 1, gy + Math.floor(m / 100) * cell - 1, cell + 2, cell + 2);
+          }
+          ctx.globalAlpha = 1;
+        }
+        ctx.strokeStyle = fg; ctx.lineWidth = 2;
+        ctx.strokeRect(gx + (hover % 100) * cell - 2, gy + Math.floor(hover / 100) * cell - 2, cell + 4, cell + 4);
+      }
+
+      drawChart(colours, muted, rule, mono, gridW);
+
+      ctx.strokeStyle = rule; ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+      readout();
+    }
+
+    // Bars: how many new numbers each wave discovered.
+    function drawChart(colours, muted, rule, mono, gridW) {
+      const n = sol.waves.length, bw = gridW / n;
+      const peak = Math.max(...sol.waves.map(w => w.length));
+      for (let w = 0; w < n; w++) {
+        const h = Math.max(1, (sol.waves[w].length / peak) * CHART);
+        const x = gx + w * bw, y = chartY + CHART - h, wd = Math.max(1, bw - (bw > 4 ? 1.5 : 0));
+        if (w <= curWave) {
+          ctx.fillStyle = colours[w]; ctx.globalAlpha = w === curWave ? Math.max(0.25, fade) : 0.85;
+          ctx.fillRect(x, y, wd, h);
+        } else {
+          ctx.fillStyle = rule; ctx.globalAlpha = 1; ctx.fillRect(x, y, wd, h);
+        }
+      }
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = muted; ctx.font = `11px ${mono}`; ctx.textBaseline = 'top';
+      ctx.textAlign = 'left'; ctx.fillText('new numbers per wave', gx, chartY + CHART + 4);
+      ctx.textAlign = 'right'; ctx.fillText(`${n - 1} waves`, gx + gridW, chartY + CHART + 4);
+    }
+
+    function readout() {
+      const c = sol.cum[curWave];
+      $('r-mode').textContent = part === 1 ? '≤ 3 presses (Part 1)' : '≤ 4 digits (Part 2)';
+      $('r-wave').textContent = `${curWave} / ${maxWave()}`;
+      $('r-count').textContent = c.count.toLocaleString();
+      $('r-off-wrap').style.display = part === 1 ? '' : 'none';
+      $('r-off').textContent = c.off;
+      $('r-sum').textContent = c.sum.toString() + (finished() ? ' ✓' : '');
+      // keycaps: new numbers each button found in this wave
+      [...$('keys').children].forEach((el, i) => {
+        const k = curWave > 0 ? sol.perBtn[curWave][i] : 0;
+        el.querySelector('i').textContent = curWave > 0 ? '+' + k : '';
+        el.classList.toggle('hit', k > 0);
+      });
+    }
+
+    function buildKeys() {
+      $('keys').innerHTML = '';
+      for (const b of buttons) {
+        const el = document.createElement('span');
+        el.className = 'key';
+        el.innerHTML = '<b></b><i></i>';
+        el.querySelector('b').textContent = `[${b}]`;
+        $('keys').appendChild(el);
+      }
+    }
+
+    // ---- hover tooltip ------------------------------------------------------
+    function onMove(e) {
+      const r = canvas.getBoundingClientRect();
+      const x = e.clientX - r.left, y = e.clientY - r.top;
+      const c = Math.floor((x - gx) / cell), row = Math.floor((y - gy) / cell);
+      const n = c >= 0 && c < 100 && row >= 0 && row < 100 ? row * 100 + c : -1;
+      if (n !== hover) { hover = n; draw(); }
+      const tip = $('tip');
+      [...$('keys').children].forEach(el => el.classList.remove('on'));
+      if (n < 0) { tip.style.display = 'none'; return; }
+      const w = sol.gridWave[n];
+      let html;
+      if (w >= 0 && w <= curWave) {
+        const nd = sol.nodes.get(String(n));
+        const seq = pathTo(sol, String(n));
+        html = `<b>${n}</b> <span>wave ${w}</span><br>` +
+               (seq.length ? seq.map(b => `[${esc(b)}]`).join('') : '<span>(no buttons pushed)</span>');
+        if (nd.btn >= 0) $('keys').children[nd.btn].classList.add('on');
+      } else if (w > curWave) {
+        html = `<b>${n}</b> <span>reached in wave ${w}, not yet shown</span>`;
+      } else {
+        html = `<b>${n}</b> <span>unreachable</span>`;
+      }
+      tip.innerHTML = html;
+      tip.style.display = 'block';
+      const sr = stage.getBoundingClientRect();
+      let tx = e.clientX - sr.left + 14, ty = e.clientY - sr.top + 14;
+      if (tx + tip.offsetWidth > sr.width - 4) tx = e.clientX - sr.left - tip.offsetWidth - 14;
+      tip.style.left = tx + 'px'; tip.style.top = ty + 'px';
+    }
+    const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    canvas.addEventListener('mousemove', onMove);
+    canvas.addEventListener('mouseleave', () => {
+      hover = -1; $('tip').style.display = 'none';
+      [...$('keys').children].forEach(el => el.classList.remove('on'));
+      draw();
+    });
+
+    // ---- animation ----------------------------------------------------------
+    const stepMs = () => 120 + (100 - +$('speed').value) * 16;   // ~120ms fast … ~1.7s slow
+    function setPlay(on) { playing = on; $('play').textContent = on ? 'pause' : 'play'; }
+    function stop() { setPlay(false); cancelAnimationFrame(raf); }
+
+    function play() {
+      if (playing) { stop(); return; }
+      if (finished()) { curWave = 0; fade = 1; }                 // replay
+      setPlay(true); last = performance.now();
+      (function frame(now) {
+        if (!playing) return;
+        const dt = now - last; last = now;
+        if (fade >= 1) {
+          if (curWave < maxWave()) { curWave++; fade = 0; }
+        } else {
+          fade = Math.min(1, fade + dt / stepMs());
+        }
+        draw();
+        if (finished()) setPlay(false); else raf = requestAnimationFrame(frame);
+      })(last);
+    }
+
+    function step() {
+      stop();
+      if (fade < 1) fade = 1;
+      else if (curWave < maxWave()) curWave++;
+      draw();
+    }
+    function reset() { stop(); curWave = 0; fade = 1; draw(); }
+
+    function toggleVariant() {
+      part = part === 2 ? 1 : 2;
+      $('variant').textContent = part === 2 ? 'part 2: ≤ 4 digits' : 'part 1: ≤ 3 presses';
+      stop(); rebuild(); draw();
+    }
+
+    // ---- controls -----------------------------------------------------------
+    $('play').onclick = play;
+    $('step').onclick = step;
+    $('reset').onclick = reset;
+    $('variant').onclick = toggleVariant;
+    $('run').onclick = () => {
+      const bs = parseButtons($('src').value);
+      if (!bs.length || !bs.every(b => BUTTON_RE.test(b))) {
+        $('r-sum').textContent = 'invalid input';
+        $('src').style.borderColor = css('--accent-2') || 'crimson';
+        return;
+      }
+      $('src').style.borderColor = '';
+      buttons = bs; stop(); rebuild(); draw();
+    };
+
+    $('src').value = SAMPLE;
+    rebuild();
+    window.addEventListener('resize', draw);
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+    draw();
+  })();
+  </script>
+</body>
+</html>

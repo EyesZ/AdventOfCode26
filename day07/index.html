@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Day 07 · AoC 2026</title>
+  <link rel="stylesheet" href="../shared/style.css">
+  <style>
+    .stage { position: relative; }
+    .tip {
+      position: absolute; pointer-events: none; display: none; max-width: 22rem;
+      padding: var(--s-1) var(--s-2);
+      font: 0.75rem/1.4 var(--font-mono);
+      background: var(--bg); color: var(--fg);
+      border: 1px solid var(--rule); border-radius: var(--r-sm);
+      box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
+    }
+    .tip span { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="site">
+      <a href="../index.html">← all days</a>
+      <a href="https://adventofcode.com/2026/day/7">puzzle</a>
+    </header>
+
+    <h1>Day 07: Lava Flows</h1>
+    <p class="lede">Every location is defined from others. Starting from the few with <b>fixed
+    coordinates</b>, known positions flow outward wave by wave until the <b>SHOVEL</b> is reached
+    (Part 1). <b>X</b> is never defined at all. It is tied to a whole web of locations that no rule
+    can place on its own, but solved together as equations the web <b>settles into place</b> and
+    marks the spot (Part 2). Hit <b>play</b>.</p>
+
+    <div class="stage">
+      <canvas id="canvas"></canvas>
+      <div class="tip" id="tip"></div>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="play">play</button>
+      <button id="step">step</button>
+      <button id="reset">reset</button>
+      <button id="variant">part 2: find X</button>
+      <span class="spacer"></span>
+      <label for="speed">speed</label>
+      <input id="speed" type="range" min="0" max="100" value="50">
+    </div>
+
+    <div class="readout">
+      <div><span>stage</span> <b id="r-phase">—</b></div>
+      <div><span>placed</span> <b id="r-placed">—</b></div>
+      <div><span>shovel</span> <b id="r-shovel">…</b></div>
+      <div id="r-x-wrap"><span>X</span> <b id="r-x">…</b></div>
+    </div>
+
+    <details class="input">
+      <summary>use your own input</summary>
+      <textarea id="src" spellcheck="false"></textarea>
+      <button id="run">run with this input</button>
+      <button id="example">load the puzzle example</button>
+      <button id="demo">back to the demo</button>
+    </details>
+
+    <section class="notes">
+      <h2>Notes</h2>
+      <p>Each line places one location: <code>at x,y</code>, an offset <code>from</code> another
+      location, or the midpoint <code>between</code> two. The input is mostly noise. Some names are
+      defined two or three times (the definitions always agree), and many rules refer to names that
+      are never defined, so they can never be resolved.</p>
+      <p><b>Part 1.</b> Start from the fixed locations and keep applying any rule whose inputs are
+      known. Each wave of the animation is one pass over the rules. Its colour cools from the fixed
+      points outward. Stop when nothing new appears. The SHOVEL is one of the reached locations, and
+      the highlighted tree is the chain of rules that placed it.</p>
+      <p><b>Part 2.</b> X appears exactly once, as one end of a <code>between</code> rule, and every
+      rule near it mentions at least two unknown locations. Rule-by-rule resolution (even running
+      rules backwards) never gets started there. Repeated definitions are what close the web. For
+      example, <code>P is between Q and X</code> and <code>P is between Q and R</code> together say
+      <code>X = R</code>. Some links involve four locations at once, so the page treats every line as
+      a linear equation (<code>Z between A and B</code> is <code>2Z − A − B = 0</code>) and solves
+      them all together with exact fractions. x and y share the same equations, so one elimination
+      solves both.</p>
+      <p>The hollow points in Part 2 start at a guess, the average of their neighbours, and glide to
+      their solved positions, turning dark as they land. The camera closes in on the web while it
+      solves. The glide is only an animation, because the solve is exact and happens
+      in one go. Locations the equations leave free are not drawn. Hover a point to see its rules.</p>
+      <p>The page opens on a generated demo with the same structure as a real input. Paste your own
+      input to run it. <b>Load the puzzle example</b> gives the eight-line example, where the shovel
+      is at <code>10185,13797</code> and there is no X.</p>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    const $ = id => document.getElementById(id);
+    const canvas = $('canvas'), ctx = canvas.getContext('2d');
+    const stage = canvas.parentElement;
+    const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+    // ---- deterministic randomness ------------------------------------------
+    function rng(seed) {
+      return () => {
+        seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    function shuffle(a, rand) {
+      for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+      return a;
+    }
+
+    // ---- exact rationals ------------------------------------------------------
+    const babs = a => a < 0n ? -a : a;
+    function gcd(a, b) { a = babs(a); b = babs(b); while (b) [a, b] = [b, a % b]; return a; }
+    function Q(n, d = 1n) {
+      if (d < 0n) { n = -n; d = -d; }
+      const g = gcd(n, d);
+      return g > 1n ? { n: n / g, d: d / g } : { n, d };
+    }
+    const ZERO = Q(0n);
+    const qsub = (a, b) => Q(a.n * b.d - b.n * a.d, a.d * b.d);
+    const qmul = (a, b) => Q(a.n * b.n, a.d * b.d);
+    const qdiv = (a, b) => Q(a.n * b.d, a.d * b.n);
+    const qnum = a => Number(a.n) / Number(a.d);
+
+    // Incremental Gaussian elimination, kept in reduced row-echelon form. Every row reads
+    // sum(coef·location) = (x, y); both coordinates share the coefficients, so they ride together.
+    function linearSystem() {
+      const piv = new Map();       // pivot name -> { row: Map(name -> Q), r: [Q, Q] }
+      const holders = new Map();   // free name  -> Set of pivot names whose row mentions it
+      let inconsistent = 0;
+      const hold = (k, p) => { if (!holders.has(k)) holders.set(k, new Set()); holders.get(k).add(p); };
+      function axpy(row, r, c, src, srcR, owner) {          // row -= c·src
+        for (const [k, kc] of src) {
+          const v = qsub(row.get(k) || ZERO, qmul(c, kc));
+          if (v.n === 0n) { row.delete(k); if (owner && holders.has(k)) holders.get(k).delete(owner); }
+          else { if (owner && !row.has(k)) hold(k, owner); row.set(k, v); }
+        }
+        r[0] = qsub(r[0], qmul(c, srcR[0])); r[1] = qsub(r[1], qmul(c, srcR[1]));
+      }
+      function add(row, r) {
+        for (const v of [...row.keys()]) {
+          const P = piv.get(v), c = row.get(v);
+          if (P && c) axpy(row, r, c, P.row, P.r, null);
+        }
+        if (!row.size) { if (r[0].n !== 0n || r[1].n !== 0n) inconsistent++; return; }
+        const [v, c] = row.entries().next().value;
+        for (const [k, kc] of row) row.set(k, qdiv(kc, c));
+        r = [qdiv(r[0], c), qdiv(r[1], c)];
+        for (const p of [...(holders.get(v) || [])]) {
+          const P = piv.get(p);
+          axpy(P.row, P.r, P.row.get(v), row, r, p);
+        }
+        holders.delete(v);
+        piv.set(v, { row, r });
+        for (const k of row.keys()) if (k !== v) hold(k, v);
+      }
+      function addRule(R) {
+        const row = new Map(), put = (k, c) => {
+          const v = Q((row.has(k) ? row.get(k).n : 0n) + c);
+          if (v.n === 0n) row.delete(k); else row.set(k, v);
+        };
+        let r = [ZERO, ZERO];
+        if (R.kind === 'at') { put(R.name, 1n); r = [Q(BigInt(R.v[0])), Q(BigInt(R.v[1]))]; }
+        else if (R.kind === 'off') { put(R.name, 1n); put(R.a, -1n); r = [Q(BigInt(R.v[0])), Q(BigInt(R.v[1]))]; }
+        else { put(R.name, 2n); put(R.a, -1n); put(R.b, -1n); }
+        add(row, r);
+      }
+      const value = v => { const P = piv.get(v); return P && P.row.size === 1 ? P.r : null; };
+      return { addRule, value, get inconsistent() { return inconsistent; } };
+    }
+
+    // ---- inputs -------------------------------------------------------------
+    const EXAMPLE = [
+      'A is at 10606,13707', 'B is +17,-161 from A', 'C is -91,+60 from D', 'E is at 10379,13888',
+      'G is +0,-0 from H', 'SHOVEL is between F and C', 'F is at 9960,13817', 'D is between E and B',
+    ].join('\n');
+
+    const sgn = d => (d < 0 ? '-' : '+') + Math.abs(d);
+    function ruleText(R) {
+      if (R.kind === 'at') return `${R.name} is at ${R.v[0]},${R.v[1]}`;
+      if (R.kind === 'off') return `${R.name} is ${sgn(R.v[0])},${sgn(R.v[1])} from ${R.a}`;
+      return `${R.name} is between ${R.a} and ${R.b}`;
+    }
+
+    // A generated input shaped like the real one: a forward-resolvable region holding the SHOVEL,
+    // a second region where X only falls out of the equations jointly, duplicates and dead ends.
+    function makeDemo(seed = 2026) {
+      for (let s = seed; s < seed + 50; s++) { const d = tryDemo(s); if (d) return d; }
+      throw new Error('demo generation failed');
+    }
+    function tryDemo(seed) {
+      const rand = rng(seed), ri = (a, b) => a + Math.floor(rand() * (b - a + 1));
+      const pick = a => a[Math.floor(rand() * a.length)];
+      const used = new Set(['SHOVEL', 'X']), pos = new Map(), rules = [];
+      const sys = linearSystem();
+      const fresh = () => {
+        let s;
+        do { s = ''; for (let i = ri(2, 6); i > 0; i--) s += String.fromCharCode(65 + ri(0, 25)); } while (used.has(s));
+        used.add(s); return s;
+      };
+      const rule = R => { rules.push(R); sys.addRule(R); };
+      const at = n => rule({ kind: 'at', name: n, v: pos.get(n) });
+      const off = (n, a) => { const p = pos.get(n), q = pos.get(a); rule({ kind: 'off', name: n, a, v: [p[0] - q[0], p[1] - q[1]] }); };
+      const btw = (z, a, b) => rule({ kind: 'btw', name: z, a, b });
+      const near = (p, list, k, ok = () => true) => list.filter(ok)
+        .map(n => [n, (pos.get(n)[0] - p[0]) ** 2 + (pos.get(n)[1] - p[1]) ** 2])
+        .sort((u, v) => u[1] - v[1]).slice(0, k).map(u => u[0]);
+      const sameParity = (a, b) => (pos.get(a)[0] - pos.get(b)[0]) % 2 === 0 && (pos.get(a)[1] - pos.get(b)[1]) % 2 === 0;
+      const mid = (a, b) => [(pos.get(a)[0] + pos.get(b)[0]) / 2, (pos.get(a)[1] + pos.get(b)[1]) / 2];
+      const disc = (c, r) => { const a = rand() * 2 * Math.PI, d = r * Math.sqrt(rand()); return [Math.round(c[0] + d * Math.cos(a)), Math.round(c[1] + d * Math.sin(a))]; };
+      const HOT = [15300, 14300], COLD = [12600, 10300];
+
+      // forward region (mostly around HOT, a little around COLD to anchor the web)
+      const F = [];
+      for (let i = 0; i < 16; i++) { const n = fresh(); pos.set(n, disc(i < 11 ? HOT : COLD, 1300)); F.push(n); at(n); }
+      const grow = name => {
+        const A = pick(F);
+        const B = rand() < 0.6 ? near(pos.get(A), F, 10, n => n !== A && sameParity(n, A))[0] : null;
+        if (B) { pos.set(name, mid(A, B)); btw(name, A, B); }
+        else { pos.set(name, [pos.get(A)[0] + ri(-260, 260), pos.get(A)[1] + ri(-260, 260)]); off(name, A); }
+        F.push(name);
+      };
+      for (let i = 0; i < 150; i++) grow(fresh());
+      grow('SHOVEL');
+      for (let i = 0; i < 30; i++) {                     // redundant, consistent second definitions
+        const Y = pick(F.slice(16)), A = near(pos.get(Y), F, 8, n => n !== Y);
+        if (A.length) off(Y, pick(A));
+      }
+
+      // the X web: every rule here names at least two unknown locations
+      const U = [];
+      pos.set('X', disc(COLD, 500));
+      const CV = fresh(), WN = fresh();
+      pos.set(CV, [pos.get('X')[0] + 2 * ri(-160, 160), pos.get('X')[1] + 2 * ri(-160, 160)]);
+      pos.set(WN, mid(CV, 'X'));
+      btw(WN, CV, 'X'); U.push(CV, WN);
+      const coldF = F.filter(n => Math.hypot(pos.get(n)[0] - COLD[0], pos.get(n)[1] - COLD[1]) < 1800);
+      const inRange = p => Math.hypot(p[0] - COLD[0], p[1] - COLD[1]) < 1900;
+      const webBtw = [];
+      for (let step = 0; step < 900; step++) {
+        const r = rand();
+        if (r < 0.22 && coldF.length) {                  // known Z, unknown A, new B = 2Z - A
+          const A = pick(U), Z = pick(near(pos.get(A), coldF, 5));
+          const p = [2 * pos.get(Z)[0] - pos.get(A)[0], 2 * pos.get(Z)[1] - pos.get(A)[1]];
+          if (!inRange(p)) continue;
+          const B = fresh(); pos.set(B, p); btw(Z, A, B); U.push(B); webBtw.push([Z, A, B]);
+        } else if (r < 0.42) {                           // new midpoint of two unknowns
+          const A = pick(U), B = near(pos.get(A), U, 8, n => n !== A && sameParity(n, A))[0];
+          if (!B) continue;
+          const Z = fresh(); pos.set(Z, mid(A, B)); btw(Z, A, B); U.push(Z); webBtw.push([Z, A, B]);
+        } else if (r < 0.58) {                           // new offset from an unknown
+          const A = pick(U), Y = fresh();
+          pos.set(Y, [pos.get(A)[0] + ri(-240, 240), pos.get(A)[1] + ri(-240, 240)]);
+          if (!inRange(pos.get(Y))) continue;
+          off(Y, A); U.push(Y);
+        } else if (r < 0.72 && webBtw.length) {         // a duplicate midpoint naming an alias
+          const [Z, A, B] = pick(webBtw), C = fresh();
+          pos.set(C, pos.get(B).slice()); btw(Z, A, C); U.push(C);
+        } else {                                         // tie two unknowns together
+          const Y = pick(U), A = near(pos.get(Y), U, 6, n => n !== Y);
+          if (A.length) off(Y, pick(A));
+        }
+        if (step > 120 && sys.value('X')) break;
+      }
+      if (!sys.value('X')) return null;
+      for (const n of [...F, ...U]) used.add(n);
+
+      // dead ends: rules that lean on names nobody defines
+      for (let i = 0; i < 40; i++) {
+        const ghost = fresh(), n = fresh(), k = pick([...F, ...U]);
+        if (rand() < 0.5) rule({ kind: 'off', name: n, a: ghost, v: [ri(-300, 300), ri(-300, 300)] });
+        else rule({ kind: 'btw', name: n, a: rand() < 0.5 ? k : ghost, b: ghost });
+      }
+      return shuffle(rules.map(ruleText), rand).join('\n');
+    }
+
+    // ---- solver -------------------------------------------------------------
+    function parse(text) {
+      const rules = [];
+      text.split('\n').forEach((raw, i) => {
+        const line = raw.trim();
+        if (!line) return;
+        let m;
+        if ((m = line.match(/^([A-Z]+) is at (-?\d+),(-?\d+)$/)))
+          rules.push({ kind: 'at', name: m[1], v: [+m[2], +m[3]] });
+        else if ((m = line.match(/^([A-Z]+) is ([+-]?\d+),([+-]?\d+) from ([A-Z]+)$/)))
+          rules.push({ kind: 'off', name: m[1], v: [+m[2], +m[3]], a: m[4] });
+        else if ((m = line.match(/^([A-Z]+) is between ([A-Z]+) and ([A-Z]+)$/)))
+          rules.push({ kind: 'btw', name: m[1], a: m[2], b: m[3] });
+        else throw new Error(`can't read line ${i + 1}: ${line}`);
+      });
+      if (!rules.length) throw new Error('no instructions');
+      return rules;
+    }
+    const deps = R => R.kind === 'at' ? [] : R.kind === 'off' ? [R.a] : [R.a, R.b];
+    function apply(R, P) {
+      if (R.kind === 'at') return R.v;
+      if (R.kind === 'off') { const p = P(R.a); return [p[0] + R.v[0], p[1] + R.v[1]]; }
+      const a = P(R.a), b = P(R.b);
+      return [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    }
+
+    function solve(text) {
+      const rules = parse(text);
+      const names = new Set();
+      for (const R of rules) { names.add(R.name); for (const d of deps(R)) names.add(d); }
+
+      // Part 1: waves of forward resolution. depth = the pass in which a location became known.
+      const pos = new Map(), depth = new Map(), via = new Map();
+      for (const R of rules) if (R.kind === 'at' && !pos.has(R.name)) { pos.set(R.name, R.v); depth.set(R.name, 0); via.set(R.name, R); }
+      for (let lvl = 1; ; lvl++) {
+        const fresh = [];
+        for (const R of rules) {
+          if (pos.has(R.name) || fresh.some(f => f[0] === R.name)) continue;
+          const ds = deps(R);
+          if (ds.every(d => depth.has(d) && depth.get(d) < lvl)) fresh.push([R.name, apply(R, n => pos.get(n)), R]);
+        }
+        if (!fresh.length) break;
+        for (const [n, p, R] of fresh) { pos.set(n, p); depth.set(n, lvl); via.set(n, R); }
+      }
+      for (const R of rules) {
+        if (!deps(R).every(d => pos.has(d))) continue;
+        const p = apply(R, n => pos.get(n)), q = pos.get(R.name);
+        if (p[0] !== q[0] || p[1] !== q[1]) throw new Error(`conflicting definitions of ${R.name}`);
+      }
+      const maxDepth = Math.max(0, ...depth.values());
+
+      // the chain of rules that placed the SHOVEL
+      const tree = [];
+      if (pos.has('SHOVEL')) {
+        const seen = new Set(), st = ['SHOVEL'];
+        while (st.length) {
+          const n = st.pop();
+          if (seen.has(n)) continue;
+          seen.add(n);
+          for (const d of deps(via.get(n))) { tree.push([d, n]); st.push(d); }
+        }
+        tree.sort((u, v) => depth.get(u[1]) - depth.get(v[1]));
+      }
+
+      // Part 2: every rule as a linear equation, solved together
+      const sys = linearSystem();
+      for (const R of rules) sys.addRule(R);
+      const exact = new Map();
+      for (const n of names) { const v = sys.value(n); if (v) exact.set(n, [qnum(v[0]), qnum(v[1])]); }
+      const joint = [...exact.keys()].filter(n => !pos.has(n));
+      const free = names.size - exact.size;
+
+      const byName = new Map();
+      for (const R of rules) { if (!byName.has(R.name)) byName.set(R.name, []); byName.get(R.name).push(R); }
+      const uses = new Map();
+      for (const R of rules) for (const d of deps(R)) uses.set(d, (uses.get(d) || 0) + 1);
+
+      return {
+        rules, names, pos, depth, via, maxDepth, tree, exact, joint, free, byName, uses,
+        shovel: pos.get('SHOVEL') || null,
+        hasX: names.has('X'), x: exact.get('X') || null, inconsistent: sys.inconsistent,
+      };
+    }
+
+    // ---- scene --------------------------------------------------------------
+    let S = null, err = null;
+    let guess = new Map(), delay = new Map(), web = [];   // Part 2 start positions, glide offsets, web links
+    let viewAll = null, viewMap = null, viewWeb = null;   // world boxes the camera fits
+
+    function build(sol) {
+      S = sol; err = null;
+      const rand = rng(11);
+      // start each jointly-solved location at the average of its neighbours, then jitter it
+      const J = new Set(S.joint), nbr = new Map();
+      const link = (a, b) => { if (!nbr.has(a)) nbr.set(a, []); nbr.get(a).push(b); };
+      for (const R of S.rules) {
+        const ns = [R.name, ...deps(R)];
+        for (const a of ns) for (const b of ns) if (a !== b) link(a, b);
+      }
+      const all = [...S.pos.values()];
+      const cen = all.length ? [all.reduce((s, p) => s + p[0], 0) / all.length, all.reduce((s, p) => s + p[1], 0) / all.length] : [0, 0];
+      guess = new Map();
+      for (let round = 0; round < 40; round++)
+        for (const n of J) {
+          const ps = (nbr.get(n) || []).map(m => S.pos.get(m) || guess.get(m)).filter(Boolean);
+          if (ps.length) guess.set(n, [ps.reduce((s, p) => s + p[0], 0) / ps.length, ps.reduce((s, p) => s + p[1], 0) / ps.length]);
+        }
+      const span = bbox([...S.pos.values(), ...S.exact.values()]);
+      const jit = 0.05 * Math.max(span.w, span.h, 1);
+      for (const n of J) {
+        const g = guess.get(n) || cen, a = rand() * 2 * Math.PI, r = jit * Math.sqrt(rand());
+        guess.set(n, [g[0] + r * Math.cos(a), g[1] + r * Math.sin(a)]);
+      }
+      const order = shuffle(S.joint.filter(n => n !== 'X'), rand);
+      delay = new Map(order.map((n, i) => [n, 0.55 * i / Math.max(1, order.length)]));
+      if (J.has('X')) delay.set('X', 0.6);
+      web = [];
+      for (const R of S.rules) {
+        const ns = [R.name, ...deps(R)];
+        if (!ns.some(n => J.has(n)) || !ns.every(n => J.has(n) || S.pos.has(n))) continue;
+        for (const d of deps(R)) web.push([R.name, d, R.name === 'X' || d === 'X']);
+      }
+      viewMap = bbox([...S.pos.values()]);
+      const jp = [...S.joint.map(n => S.exact.get(n)), ...S.joint.map(n => guess.get(n))];
+      viewAll = bbox([...S.pos.values(), ...jp]);
+      viewWeb = viewAll;
+      if (jp.length) {                                    // the web's core, always keeping X in frame
+        const c = core(jp), x = S.joint.includes('X') ? S.exact.get('X') : null;
+        viewWeb = grow(x ? bbox([[c.x0, c.y0], [c.x0 + c.w, c.y0 + c.h], x]) : c, 0.1);
+      }
+      makeTimeline();
+    }
+
+    function grow(b, f) {
+      const m = f * Math.max(b.w, b.h, 1);
+      return { x0: b.x0 - m, y0: b.y0 - m, w: b.w + 2 * m, h: b.h + 2 * m };
+    }
+    // box around the middle 92% of points on each axis, so a few stragglers don't zoom it out
+    function core(ps) {
+      const q = (vs, f) => vs[Math.min(vs.length - 1, Math.floor(f * vs.length))];
+      const xs = ps.map(p => p[0]).sort((u, v) => u - v), ys = ps.map(p => p[1]).sort((u, v) => u - v);
+      const x0 = q(xs, 0.04), y0 = q(ys, 0.04);
+      return { x0, y0, w: q(xs, 0.96) - x0, h: q(ys, 0.96) - y0 };
+    }
+    function bbox(ps) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [x, y] of ps) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+      if (!isFinite(x0)) return { x0: 0, y0: 0, w: 1, h: 1 };
+      return { x0, y0, w: x1 - x0, h: y1 - y0 };
+    }
+
+    // ---- timeline -----------------------------------------------------------
+    let phases = [], T = 0, total = 0, part = 2;
+    const showPart2 = () => part === 2 && S && S.joint.length > 0;
+    function makeTimeline() {
+      phases = [
+        { key: 'seeds',  label: 'fixed points', dur: 0.9 },
+        { key: 'flow',   label: 'flowing outward', dur: Math.min(6, Math.max(2.2, S.maxDepth * 0.22)) },
+        { key: 'shovel', label: S.shovel ? 'shovel found (Part 1)' : 'no SHOVEL', dur: 1.6 },
+      ];
+      if (showPart2()) phases.push(
+        { key: 'stuck', label: 'the X web', dur: 1.5 },
+        { key: 'solve', label: 'solving together', dur: 3.2 },
+        { key: 'xmark', label: S.x ? 'X marks the spot (Part 2)' : 'X stays free', dur: 1.0 },
+      );
+      let t = 0;
+      for (const p of phases) { p.start = t; t += p.dur; p.end = t; }
+      total = t; T = 0;
+    }
+    function current() {
+      for (const p of phases) if (T < p.end) return { p, e: (T - p.start) / p.dur };
+      return { p: phases[phases.length - 1], e: 1 };
+    }
+    const at = key => phases.findIndex(p => p.key === key);
+    const reached = key => { const i = at(key); return i >= 0 && T >= phases[i].end; };
+    const inOrAfter = key => { const i = at(key); return i >= 0 && T >= phases[i].start; };
+    const ease = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    const clamp01 = t => Math.max(0, Math.min(1, t));
+
+    // where a jointly-solved location is drawn right now (null = not on screen yet)
+    function jointPos(n) {
+      if (!showPart2() || !inOrAfter('stuck')) return null;
+      const g = guess.get(n), t = S.exact.get(n);
+      if (!inOrAfter('solve')) return g;
+      if (reached('solve')) return t;
+      const { e } = current(), d = delay.get(n) || 0;
+      const u = ease(clamp01((e - d) / 0.4));
+      return [g[0] + (t[0] - g[0]) * u, g[1] + (t[1] - g[1]) * u];
+    }
+    function landed(n) {
+      if (reached('solve')) return true;
+      if (!inOrAfter('solve')) return false;
+      return current().e >= (delay.get(n) || 0) + 0.4;
+    }
+    // how far the forward flow has got, in waves
+    function flowLevel() {
+      const { p, e } = current();
+      if (p.key === 'seeds') return 0;
+      if (p.key === 'flow') return e * S.maxDepth;
+      return S.maxDepth;
+    }
+    function where(n) {
+      if (S.pos.has(n)) return S.depth.get(n) <= flowLevel() ? S.pos.get(n) : null;
+      return S.exact.has(n) ? jointPos(n) : null;
+    }
+
+    // ---- geometry -----------------------------------------------------------
+    let W = 0, H = 0, scale = 1, ox = 0, oy = 0;
+    function layout() {
+      W = stage.clientWidth;
+      H = Math.round(Math.min(W * 0.78, 640));
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = W * dpr; canvas.height = H * dpr;
+      canvas.style.height = H + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (!S) return;
+      // the camera shows the whole map, then closes in on the X web during Part 2
+      let b = showPart2() ? viewAll : viewMap;
+      if (showPart2() && inOrAfter('stuck')) {
+        const { p, e } = current(), k = p.key === 'stuck' ? ease(e) : 1;
+        b = { x0: b.x0 + (viewWeb.x0 - b.x0) * k, y0: b.y0 + (viewWeb.y0 - b.y0) * k,
+              w: b.w + (viewWeb.w - b.w) * k, h: b.h + (viewWeb.h - b.h) * k };
+      }
+      const pad = 34;
+      scale = Math.min((W - 2 * pad) / Math.max(b.w, 1), (H - 2 * pad) / Math.max(b.h, 1));
+      ox = (W - b.w * scale) / 2 - b.x0 * scale;
+      oy = (H - b.h * scale) / 2 - b.y0 * scale;
+    }
+    const sx = p => ox + p[0] * scale, sy = p => oy + p[1] * scale;
+
+    // ---- colour -------------------------------------------------------------
+    function rgb(c) {
+      const m = c.match(/^#([0-9a-f]{6})$/i);
+      return m ? [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16)) : [128, 128, 128];
+    }
+    const mix = (a, b, t) => `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * t)).join(',')})`;
+    const fmt = p => p.map(v => Number.isInteger(v) ? v : v.toFixed(1)).join(',');
+
+    // ---- drawing ------------------------------------------------------------
+    function draw() {
+      layout();
+      const muted = css('--muted'), rule = css('--rule'), accent = css('--accent'),
+            accent2 = css('--accent-2'), fg = css('--fg'), bg = css('--bg');
+      const mono = css('--font-mono') || 'monospace';
+      ctx.clearRect(0, 0, W, H);
+      if (!S) {
+        ctx.fillStyle = accent2; ctx.font = `13px ${mono}`; ctx.textAlign = 'center';
+        ctx.fillText(err || 'no input', W / 2, H / 2);
+        frame(rule); return readout();
+      }
+      const { p, e } = current(), ph = p.key, L = flowLevel();
+      const hot = rgb(accent2), cool = rgb(accent);
+      const heat = n => mix(hot, cool, S.maxDepth ? Math.min(1, S.depth.get(n) / S.maxDepth) : 0);
+      const rad = 2.4;
+
+      // forward links (each location to the ones its rule used)
+      ctx.strokeStyle = muted; ctx.lineWidth = 0.7; ctx.globalAlpha = 0.22;
+      ctx.beginPath();
+      for (const [n, R] of S.via) {
+        if (S.depth.get(n) > L) continue;
+        for (const d of deps(R)) { const a = S.pos.get(d), b = S.pos.get(n); ctx.moveTo(sx(a), sy(a)); ctx.lineTo(sx(b), sy(b)); }
+      }
+      ctx.stroke(); ctx.globalAlpha = 1;
+
+      // Part 2 web
+      const webOn = showPart2() && inOrAfter('stuck');
+      if (webOn) {
+        const fade = ph === 'stuck' ? ease(e) : 1;
+        const settled = reached('solve') ? 0.12 : 0.28;
+        ctx.strokeStyle = accent2; ctx.lineWidth = 0.7; ctx.globalAlpha = settled * fade;
+        ctx.beginPath();
+        for (const [a, b] of web) { const P = where(a), R = where(b); if (P && R) { ctx.moveTo(sx(P), sy(P)); ctx.lineTo(sx(R), sy(R)); } }
+        ctx.stroke(); ctx.globalAlpha = 1;
+      }
+
+      // forward points
+      for (const [n, q] of S.pos) {
+        const d = S.depth.get(n);
+        if (d > L) continue;
+        const newest = ph === 'flow' && d > L - 1.5, seed = d === 0;
+        ctx.fillStyle = heat(n);
+        ctx.beginPath(); ctx.arc(sx(q), sy(q), seed ? rad + 1.4 : rad, 0, 2 * Math.PI); ctx.fill();
+        if (newest || (seed && ph === 'seeds')) {
+          const pulse = seed && ph === 'seeds' ? 0.5 + 0.5 * Math.sin(e * Math.PI * 4) : clamp01(1 - (L - d));
+          ctx.globalAlpha = 0.35 * pulse;
+          ctx.beginPath(); ctx.arc(sx(q), sy(q), rad + 5 + 3 * pulse, 0, 2 * Math.PI); ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      // the SHOVEL's chain
+      if (S.shovel && inOrAfter('shovel')) {
+        const k = ph === 'shovel' ? ease(e) : 1, dim = showPart2() && inOrAfter('stuck') ? 0.45 : 1;
+        ctx.strokeStyle = fg; ctx.lineWidth = 1.6; ctx.globalAlpha = 0.8 * dim;
+        ctx.beginPath();
+        for (const [a, b] of S.tree.slice(0, Math.ceil(k * S.tree.length))) {
+          const P = S.pos.get(a), R = S.pos.get(b); ctx.moveTo(sx(P), sy(P)); ctx.lineTo(sx(R), sy(R));
+        }
+        ctx.stroke(); ctx.globalAlpha = 1;
+        if (k >= 1) {
+          ctx.globalAlpha = dim; ring(S.shovel, rad, fg, 2);
+          tag(S.shovel, rad, `SHOVEL ${fmt(S.shovel)}`, fg, mono, true); ctx.globalAlpha = 1;
+        }
+      }
+
+      // jointly-solved points
+      if (webOn) {
+        const fade = ph === 'stuck' ? ease(e) : 1;
+        for (const n of S.joint) {
+          if (n === 'X') continue;
+          const q = where(n), done = landed(n);
+          ctx.globalAlpha = fade;
+          ctx.beginPath(); ctx.arc(sx(q), sy(q), rad, 0, 2 * Math.PI);
+          if (done) { ctx.fillStyle = fg; ctx.fill(); }
+          else { ctx.fillStyle = bg; ctx.fill(); ctx.strokeStyle = accent2; ctx.lineWidth = 1; ctx.stroke(); }
+        }
+        ctx.globalAlpha = 1;
+        if (S.joint.includes('X')) {
+          const q = where('X');
+          ctx.globalAlpha = fade;
+          if (!landed('X')) {
+            ctx.fillStyle = accent2; ctx.font = `700 13px ${mono}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText('?', sx(q), sy(q));
+          }
+          ctx.globalAlpha = 1;
+          if (ph === 'xmark' || (reached('solve') && T >= total)) {
+            const k = ph === 'xmark' ? ease(e) : 1;
+            bigX(q, 8 + 22 * k, accent2, 3.5);
+            tag(q, 22, `X ${fmt(S.x)}`, accent2, mono, true, true);
+          }
+        }
+      }
+
+      frame(rule);
+      readout();
+    }
+
+    function ring(q, rad, colour, w) {
+      ctx.strokeStyle = colour; ctx.lineWidth = w;
+      ctx.beginPath(); ctx.arc(sx(q), sy(q), rad + 4, 0, 2 * Math.PI); ctx.stroke();
+    }
+    function bigX(q, r, colour, w) {
+      const x = sx(q), y = sy(q);
+      ctx.strokeStyle = css('--bg'); ctx.lineWidth = w + 4; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(x - r, y - r); ctx.lineTo(x + r, y + r); ctx.moveTo(x + r, y - r); ctx.lineTo(x - r, y + r); ctx.stroke();
+      ctx.strokeStyle = colour; ctx.lineWidth = w;
+      ctx.stroke(); ctx.lineCap = 'butt';
+    }
+    function tag(q, rad, text, colour, mono, bold, below) {
+      ctx.font = `${bold ? 700 : 600} 12px ${mono}`;
+      const w = ctx.measureText(text).width;
+      let x = sx(q) + rad + 8;
+      if (x + w + 6 > W) x = sx(q) - rad - 8 - w;
+      const y = sy(q) + (below ? 1 : -1) * (rad + 8);
+      ctx.fillStyle = css('--bg'); const a = ctx.globalAlpha; ctx.globalAlpha = 0.85 * a;
+      ctx.fillRect(x - 3, y - 9, w + 6, 18); ctx.globalAlpha = a;
+      ctx.fillStyle = colour; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillText(text, x, y);
+    }
+    function frame(rule) { ctx.strokeStyle = rule; ctx.lineWidth = 1; ctx.strokeRect(0.5, 0.5, W - 1, H - 1); }
+
+    function readout() {
+      if (!S) {
+        ['r-placed', 'r-shovel', 'r-x'].forEach(id => $(id).textContent = '—');
+        $('r-phase').textContent = err ? 'error' : '—'; return;
+      }
+      const { p } = current(), L = flowLevel();
+      let fwd = 0;
+      for (const d of S.depth.values()) if (d <= L) fwd++;
+      $('r-phase').textContent = p.label;
+      let placed = `${fwd} by rules`;
+      if (showPart2() && inOrAfter('stuck')) placed += ` · ${S.joint.length} together · ${S.free} free`;
+      $('r-placed').textContent = placed;
+      $('r-shovel').textContent = !S.shovel ? (reached('flow') ? 'never reached' : '…')
+        : reached('flow') ? `${fmt(S.shovel)}${reached('shovel') ? ' ✓' : ''}` : '…';
+      $('r-x-wrap').style.display = part === 2 ? '' : 'none';
+      $('r-x').textContent = !S.hasX ? 'no X in this input'
+        : !S.x ? "can't be pinned down"
+        : S.pos.has('X') ? fmt(S.x)
+        : T >= total ? `${fmt(S.x)} ✓` : '…';
+    }
+
+    // ---- hover --------------------------------------------------------------
+    canvas.addEventListener('mousemove', ev => {
+      const tip = $('tip');
+      if (!S) return;
+      const r = canvas.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
+      let best = null, bd = 64;
+      for (const n of [...S.pos.keys(), ...S.joint]) {
+        const q = where(n);
+        if (!q) continue;
+        const d = (sx(q) - mx) ** 2 + (sy(q) - my) ** 2;
+        if (d < bd) { bd = d; best = n; }
+      }
+      if (!best) { tip.style.display = 'none'; return; }
+      const defs = S.byName.get(best) || [], solved = !S.pos.has(best);
+      let html = `<b>${best}</b> `;
+      html += solved && !landed(best) ? '<span>unknown</span>' : `${fmt(S.exact.get(best) || S.pos.get(best))}`;
+      html += solved ? ' <span>(solved together)</span>' : ` <span>(wave ${S.depth.get(best)})</span>`;
+      for (const R of defs.slice(0, 4)) html += `<br><span>${ruleText(R)}</span>`;
+      if (defs.length > 4) html += `<br><span>+${defs.length - 4} more</span>`;
+      if (!defs.length) html += '<br><span>never defined</span>';
+      html += `<br><span>used by ${S.uses.get(best) || 0} rule${S.uses.get(best) === 1 ? '' : 's'}</span>`;
+      tip.innerHTML = html; tip.style.display = 'block';
+      const sr = stage.getBoundingClientRect();
+      let tx = ev.clientX - sr.left + 14;
+      if (tx + tip.offsetWidth > sr.width - 4) tx = ev.clientX - sr.left - tip.offsetWidth - 14;
+      tip.style.left = tx + 'px'; tip.style.top = (ev.clientY - sr.top + 14) + 'px';
+    });
+    canvas.addEventListener('mouseleave', () => { $('tip').style.display = 'none'; });
+
+    // ---- animation ----------------------------------------------------------
+    let playing = false, raf = 0, last = 0;
+    const rate = () => 0.35 + (+$('speed').value / 100) * 1.65;   // timeline seconds per second
+    function setPlay(on) { playing = on; $('play').textContent = on ? 'pause' : 'play'; }
+    function stop() { setPlay(false); cancelAnimationFrame(raf); }
+
+    function play() {
+      if (!S) return;
+      if (playing) { stop(); return; }
+      if (T >= total) T = 0;
+      setPlay(true); last = performance.now();
+      (function tick(now) {
+        if (!playing) return;
+        T = Math.min(total, T + (now - last) / 1000 * rate()); last = now;
+        draw();
+        if (T >= total) setPlay(false); else raf = requestAnimationFrame(tick);
+      })(last);
+    }
+    function step() {
+      if (!S) return;
+      stop();
+      const next = phases.find(p => p.end > T + 1e-9);
+      T = next ? next.end : total;
+      draw();
+    }
+    function reset() { stop(); T = 0; draw(); }
+
+    function load(text) {
+      stop();
+      try { build(solve(text)); }
+      catch (ex) { S = null; err = ex.message; }
+      draw();
+      return !err;
+    }
+
+    // ---- controls -----------------------------------------------------------
+    let demo = null;
+    const getDemo = () => demo || (demo = makeDemo());
+
+    $('play').onclick = play;
+    $('step').onclick = step;
+    $('reset').onclick = reset;
+    $('variant').onclick = () => {
+      part = part === 2 ? 1 : 2;
+      $('variant').textContent = part === 2 ? 'part 2: find X' : 'part 1: shovel';
+      stop();
+      if (S) makeTimeline();
+      draw();
+    };
+    $('run').onclick = () => {
+      const ok = load($('src').value.replace(/\r/g, ''));
+      $('src').style.borderColor = ok ? '' : (css('--accent-2') || 'crimson');
+    };
+    $('example').onclick = () => { $('src').value = EXAMPLE; $('run').onclick(); };
+    $('demo').onclick = () => { $('src').value = getDemo(); $('run').onclick(); };
+    window.addEventListener('resize', () => { if (!playing) draw(); });
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+
+    $('src').value = getDemo();
+    load($('src').value);
+  })();
+  </script>
+</body>
+</html>

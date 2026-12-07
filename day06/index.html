@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Day 06 · AoC 2026</title>
+  <link rel="stylesheet" href="../shared/style.css">
+  <style>
+    .stage { position: relative; }
+    .tip {
+      position: absolute; pointer-events: none; display: none;
+      padding: var(--s-1) var(--s-2);
+      font: 0.75rem/1.4 var(--font-mono);
+      background: var(--bg); color: var(--fg);
+      border: 1px solid var(--rule); border-radius: var(--r-sm);
+      box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
+    }
+    .tip span { color: var(--muted); }
+    .fields {
+      display: flex; flex-wrap: wrap; gap: var(--s-2) var(--s-4); align-items: center;
+      margin: var(--s-2) 0;
+      font-family: var(--font-mono); font-size: 0.8125rem;
+    }
+    .fields label { color: var(--muted); }
+    .fields input {
+      font: inherit; padding: var(--s-1) var(--s-2);
+      background: var(--code-bg); color: var(--fg);
+      border: 1px solid var(--rule); border-radius: var(--r-sm);
+    }
+    #anchors { width: 18rem; }
+    #target { width: 6rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="site">
+      <a href="../index.html">← all days</a>
+      <a href="https://adventofcode.com/2026/day/6">puzzle</a>
+    </header>
+
+    <h1>Day 06: Obscured Airfield</h1>
+    <p class="lede">The manual lists which lights are wired together, but not where they sit, so
+    it starts as a hairball. Lights with only <b>two wires</b> must be corners. Distances from two
+    corners <b>unfold</b> it into a square grid. Four wavefronts from the corners meet only at the
+    <b>middle</b> (Part 1). Then a <b>flip and rotation</b> line up lights 1, 2 and 3 with their
+    coordinates and give the position of the target light (Part 2). Hit <b>play</b>.</p>
+
+    <div class="stage">
+      <canvas id="canvas"></canvas>
+      <div class="tip" id="tip"></div>
+    </div>
+
+    <div class="controls">
+      <button class="primary" id="play">play</button>
+      <button id="step">step</button>
+      <button id="reset">reset</button>
+      <button id="variant">part 2: orient</button>
+      <span class="spacer"></span>
+      <label for="speed">speed</label>
+      <input id="speed" type="range" min="0" max="100" value="50">
+    </div>
+
+    <div class="readout">
+      <div><span>stage</span> <b id="r-phase">—</b></div>
+      <div><span>grid</span> <b id="r-grid">—</b></div>
+      <div><span>middle</span> <b id="r-mid">…</b></div>
+      <div id="r-target-wrap"><span>target</span> <b id="r-target">…</b></div>
+    </div>
+
+    <details class="input">
+      <summary>use your own input</summary>
+      <textarea id="src" spellcheck="false"></textarea>
+      <div class="fields">
+        <label for="anchors">anchors</label>
+        <input id="anchors" spellcheck="false">
+        <label for="target">target</label>
+        <input id="target" spellcheck="false">
+      </div>
+      <button id="run">run with this input</button>
+      <button id="real">use the real-input anchors</button>
+      <button id="example">load the puzzle example</button>
+      <button id="demo">back to the demo</button>
+    </details>
+
+    <section class="notes">
+      <h2>Notes</h2>
+      <p>Every light is wired to its orthogonal neighbours, so the <b>corners</b> are the only lights
+      with two wires. In an <i>n&times;n</i> grid the number of wire hops between two lights is their
+      Manhattan distance. Put corner A at (0,0) and a neighbouring corner B (one that is
+      <i>n</i>&minus;1 hops away) at (0,<i>n</i>&minus;1). A light at (r,c) is then
+      <code>dA = r + c</code> hops from A and <code>dB = r + (n&minus;1&minus;c)</code> from B.
+      Two breadth-first searches therefore place every light:
+      <code>c = (dA &minus; dB + n&minus;1) / 2</code>, <code>r = dA &minus; c</code>. That is
+      the <b>unfold</b>.</p>
+      <p><b>Part 1.</b> The middle light is the only one exactly <i>n</i>&minus;1 hops from all
+      four corners. The wavefronts grow one hop per tick, and a light gets brighter for each corner
+      that has reached it. At tick <i>n</i>&minus;1 only the middle is lit by all four.</p>
+      <p><b>Part 2.</b> The unfold is correct only up to the 8 symmetries of a square. Trying each
+      one and shifting so light 1 lands on its coordinates, exactly one also puts lights 2 and 3 in
+      place. The animation does that as a flip (if needed), then a rotation, and finally labels the
+      target. Coordinates are <code>x,y</code> with x to the right and y downward.</p>
+      <p>The <b>part</b> button switches modes. <b>Part 1</b> stops once the corner waves have found
+      the middle and needs no anchors. <b>Part 2</b> goes on to flip, rotate and place the target.</p>
+      <p>The page opens on a generated 15&times;15 demo so the light IDs fit on screen. To run your
+      own manual, paste it and press <b>use the real-input anchors</b>, which fills in
+      <code>1@47,30 2@29,59 3@56,35</code> and target <code>2026</code>.
+      <b>Load the puzzle example</b> gives the 3&times;3 grid, where light 7 lands at
+      <code>12,22</code>.</p>
+    </section>
+  </div>
+
+  <script>
+  (() => {
+    const $ = id => document.getElementById(id);
+    const canvas = $('canvas'), ctx = canvas.getContext('2d');
+    const stage = canvas.parentElement;
+    const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+    // ---- deterministic randomness ------------------------------------------
+    function rng(seed) {
+      return () => {
+        seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+    function shuffle(a, rand) {
+      for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+      return a;
+    }
+
+    // The 8 symmetries of the square on (r,c): same encoding as day06.cpp's sym().
+    function sym(k, [r, c]) {
+      if (k & 4) [r, c] = [c, r];
+      if (k & 1) r = -r;
+      if (k & 2) c = -c;
+      return [r, c];
+    }
+
+    // ---- inputs -------------------------------------------------------------
+    const EXAMPLE = '7-8\n6-9,8\n1-4,6\n5-7,6,2\n9-2,4\n3-1\n8-3';
+    const EXAMPLE_ANCHORS = '1@11,20 2@10,22 3@12,20', EXAMPLE_TARGET = '7';
+    const REAL_ANCHORS = '1@47,30 2@29,59 3@56,35', REAL_TARGET = '2026';
+
+    // A 15x15 grid with shuffled IDs, wires listed once from a random end, lines shuffled.
+    function makeDemo(n = 15, seed = 2026) {
+      const rand = rng(seed);
+      const ids = shuffle(Array.from({ length: n * n }, (_, i) => i + 1), rand);
+      const at = (r, c) => ids[r * n + c];
+      const out = new Map(ids.map(id => [id, []]));
+      for (let r = 0; r < n; r++) for (let c = 0; c < n; c++)
+        for (const [dr, dc] of [[0, 1], [1, 0]]) {
+          if (r + dr >= n || c + dc >= n) continue;
+          let a = at(r, c), b = at(r + dr, c + dc);
+          if (rand() < 0.5) [a, b] = [b, a];
+          out.get(a).push(b);
+        }
+      const lines = shuffle([...out].filter(([, v]) => v.length).map(([a, v]) => `${a}-${v.join(',')}`), rand);
+      // ground truth: rotate/flip by k0, shift by (dx,dy)
+      const k0 = 5, dx = 24, dy = 17;
+      const where = id => { const i = ids.indexOf(id); const [x, y] = sym(k0, [Math.floor(i / n), i % n]); return `${x + dx},${y + dy}`; };
+      return { text: lines.join('\n'), anchors: [1, 2, 3].map(id => `${id}@${where(id)}`).join(' '), target: '42' };
+    }
+
+    // ---- solver (port of day06.cpp) ----------------------------------------
+    function parse(text) {
+      const g = new Map();
+      const add = (a, b) => { if (!g.has(a)) g.set(a, new Set()); if (b !== undefined) g.get(a).add(b); };
+      for (const line of text.split('\n')) {
+        const dash = line.indexOf('-');
+        if (dash < 0) continue;
+        const a = line.slice(0, dash).trim();
+        if (!/^\d+$/.test(a)) throw new Error('bad line: ' + line);
+        add(a);
+        for (const tok of line.slice(dash + 1).split(',')) {
+          const b = tok.trim();
+          if (!b) continue;
+          if (!/^\d+$/.test(b)) throw new Error('bad id: ' + b);
+          add(a, b); add(b, a);
+        }
+      }
+      return g;
+    }
+
+    function bfs(g, src) {
+      const dist = new Map([[src, 0]]), q = [src];
+      for (let h = 0; h < q.length; h++) {
+        const u = q[h];
+        for (const v of g.get(u)) if (!dist.has(v)) { dist.set(v, dist.get(u) + 1); q.push(v); }
+      }
+      return dist;
+    }
+
+    function parseAnchors(s) {
+      const out = [];
+      for (const tok of s.trim().split(/\s+/)) {
+        const m = tok.match(/^(\d+)@(-?\d+),(-?\d+)$/);
+        if (!m) throw new Error('anchors look like 1@47,30 2@29,59 3@56,35');
+        out.push({ id: m[1], x: +m[2], y: +m[3] });
+      }
+      return out;
+    }
+
+    function solve(text, anchorText, target) {
+      const g = parse(text);
+      const N = g.size, n = Math.round(Math.sqrt(N));
+      if (n * n !== N) throw new Error(`${N} lights is not a square grid`);
+      const ids = [...g.keys()];
+      const corners = n === 1 ? [ids[0]] : ids.filter(id => g.get(id).size === 2);
+      if (n > 1 && corners.length !== 4) throw new Error(`expected 4 corners, found ${corners.length}`);
+      const dists = corners.map(c => bfs(g, c));
+      if (dists[0].size !== N) throw new Error('the wires are not all connected');
+
+      // unfold
+      const A = corners[0], dA = dists[0];
+      const bi = n === 1 ? 0 : corners.findIndex(c => dA.get(c) === n - 1);
+      const dB = dists[bi];
+      const grid = new Map();
+      for (const id of ids) {
+        const c = (dA.get(id) - dB.get(id) + n - 1) / 2;
+        grid.set(id, [dA.get(id) - c, c]);
+      }
+      for (const [u, adj] of g) for (const v of adj) {
+        const [a, b] = grid.get(u), [p, q] = grid.get(v);
+        if (Math.abs(a - p) + Math.abs(b - q) !== 1) throw new Error("the wires don't form a grid");
+      }
+
+      // Part 1: exactly n-1 hops from all four corners
+      let mid = null;
+      if (n % 2 === 1) mid = ids.find(id => dists.every(d => d.get(id) === n - 1)) ?? null;
+
+      const sol = { g, n, ids, corners, dists, grid, mid, anchors: [], target, orient: null, answer: null, p2err: null };
+
+      // Part 2: the symmetry + shift that pins every anchor (a problem here only disables Part 2)
+      try {
+        const anchors = parseAnchors(anchorText);
+        for (const a of anchors) if (!grid.has(a.id)) throw new Error(`anchor light ${a.id} is not in the manual`);
+        if (!grid.has(target)) throw new Error(`target light ${target} is not in the manual`);
+        let orient = null;
+        for (let k = 0; k < 8 && !orient; k++) {
+          const [r0, c0] = sym(k, grid.get(anchors[0].id));
+          const dx = anchors[0].x - r0, dy = anchors[0].y - c0;
+          if (anchors.every(a => { const [r, c] = sym(k, grid.get(a.id)); return r + dx === a.x && c + dy === a.y; }))
+            orient = { k, dx, dy };
+        }
+        if (!orient) throw new Error('no orientation fits the anchors');
+        const [tr, tc] = sym(orient.k, grid.get(target));
+        Object.assign(sol, { anchors, orient, answer: [tr + orient.dx, tc + orient.dy] });
+      } catch (ex) { sol.p2err = ex.message; }
+      return sol;
+    }
+
+    // ---- scene --------------------------------------------------------------
+    // World units: one grid hop = 1, origin at the grid's centre, x right, y down.
+    let S = null, err = null;
+    let nodes = [], edges = [];          // nodes: {id, T:[x,y] tangled, G:[x,y] unfolded}
+    let M = [[1, 0], [0, 1]], flipS = 1, theta = 0, off = [0, 0];
+
+    function build(sol) {
+      S = sol; err = null;
+      const h = (S.n - 1) / 2, rand = rng(7), R = Math.max(1, h) * 1.25;
+      const index = new Map();
+      nodes = S.ids.map((id, i) => {
+        index.set(id, i);
+        const a = rand() * 2 * Math.PI, rr = R * Math.sqrt(rand());
+        const [r, c] = S.grid.get(id);
+        return { id, T: [rr * Math.cos(a), rr * Math.sin(a)], G: [r - h, c - h] };
+      });
+      edges = [];
+      for (const [u, adj] of S.g) for (const v of adj) if (u < v) edges.push([index.get(u), index.get(v)]);
+      // M maps unfolded (r,c) to puzzle (x,y); split it into a flip then a rotation: M = R(theta)·diag(1,s)
+      M = [[1, 0], [0, 1]]; flipS = 1; theta = 0; off = [0, 0];
+      if (S.orient) {
+        const e1 = sym(S.orient.k, [1, 0]), e2 = sym(S.orient.k, [0, 1]);
+        M = [[e1[0], e2[0]], [e1[1], e2[1]]];
+        flipS = M[0][0] * M[1][1] - M[0][1] * M[1][0];
+        theta = Math.atan2(M[1][0], M[0][0]);
+        // puzzle coordinates = M·(world) + off
+        const [hx, hy] = sym(S.orient.k, [h, h]);
+        off = [hx + S.orient.dx, hy + S.orient.dy];
+      }
+      S.index = index;
+      makeTimeline();
+    }
+
+    // ---- timeline -----------------------------------------------------------
+    let phases = [], T = 0, total = 0, part = 2;
+    const showPart2 = () => part === 2 && S && S.orient;
+    function makeTimeline() {
+      phases = [
+        { key: 'tangled', label: 'tangled', dur: 0.9 },
+        { key: 'corners', label: 'find corners', dur: 1.3 },
+        { key: 'unfold',  label: 'unfold', dur: 2.6 },
+        { key: 'waves',   label: 'corner waves', dur: 3.0 },
+      ];
+      if (showPart2()) phases.push(
+        { key: 'flip',    label: 'flip', dur: flipS < 0 ? 1.1 : 0 },
+        { key: 'rotate',  label: 'rotate', dur: Math.abs(theta) > 1e-9 ? 1.4 : 0 },
+        { key: 'done',    label: 'oriented (Part 2)', dur: 0.6 },
+      );
+      else phases.push({ key: 'middle', label: 'middle found (Part 1)', dur: 0.6 });
+      let t = 0;
+      for (const p of phases) { p.start = t; t += p.dur; p.end = t; }
+      total = t; T = 0;
+    }
+    function current() {
+      for (const p of phases) if (T < p.end) return { p, e: (T - p.start) / p.dur };
+      const p = phases[phases.length - 1];
+      return { p, e: 1 };
+    }
+    const reached = key => T >= phases.find(p => p.key === key).end;
+    const ease = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+    // world position of node i at the current time
+    function posOf(nd, ph, e) {
+      const [gx, gy] = nd.G;
+      switch (ph) {
+        case 'tangled': case 'corners': return nd.T;
+        case 'unfold': { const u = ease(e); return [nd.T[0] + (gx - nd.T[0]) * u, nd.T[1] + (gy - nd.T[1]) * u]; }
+        case 'waves': case 'middle': return nd.G;
+        case 'flip': { const sy = 1 + (flipS - 1) * ease(e); return [gx, gy * sy]; }
+        default: {                      // rotate / done
+          const a = theta * (ph === 'rotate' ? ease(e) : 1), y = gy * flipS;
+          return [gx * Math.cos(a) - y * Math.sin(a), gx * Math.sin(a) + y * Math.cos(a)];
+        }
+      }
+    }
+
+    // ---- geometry -----------------------------------------------------------
+    let W = 0, H = 0, scale = 1, cx = 0, cy = 0;
+    function layout() {
+      W = stage.clientWidth;
+      H = Math.round(Math.min(W, 640));
+      const span = S ? Math.max(1, S.n - 1) : 1;
+      scale = 0.64 * Math.min(W, H) / span;
+      cx = W / 2; cy = H / 2;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = W * dpr; canvas.height = H * dpr;
+      canvas.style.height = H + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    const sx = p => cx + p[0] * scale, sy = p => cy + p[1] * scale;
+
+    // ---- drawing ------------------------------------------------------------
+    function draw() {
+      layout();
+      const muted = css('--muted'), rule = css('--rule'), accent = css('--accent'),
+            accent2 = css('--accent-2'), fg = css('--fg'), bg = css('--bg');
+      const mono = css('--font-mono') || 'monospace';
+      ctx.clearRect(0, 0, W, H);
+      if (!S) {
+        ctx.fillStyle = accent2; ctx.font = `13px ${mono}`; ctx.textAlign = 'center';
+        ctx.fillText(err || 'no input', W / 2, H / 2);
+        frame(rule); return readout();
+      }
+      const { p, e } = current(), ph = p.key;
+      const pts = nodes.map(nd => posOf(nd, ph, e));
+      const rad = Math.max(1.4, Math.min(11, scale * 0.3));
+      const labels = scale >= 26;
+
+      // wires
+      const tangledness = ph === 'tangled' || ph === 'corners' ? 1 : ph === 'unfold' ? 1 - ease(e) : 0;
+      ctx.strokeStyle = muted; ctx.globalAlpha = 0.25 + 0.3 * (1 - tangledness) * (labels ? 1 : 0.6);
+      ctx.lineWidth = Math.max(0.6, Math.min(2, scale * 0.06));
+      ctx.beginPath();
+      for (const [a, b] of edges) { ctx.moveTo(sx(pts[a]), sy(pts[a])); ctx.lineTo(sx(pts[b]), sy(pts[b])); }
+      ctx.stroke(); ctx.globalAlpha = 1;
+
+      // wave level: how many corners have reached each light
+      const k = ph === 'waves' ? Math.floor(ease(e) * (S.n - 1) + 1e-9) : (reached('waves') ? S.n - 1 : -1);
+      const showWaves = ph === 'waves';
+      const isCorner = new Set(S.corners);
+
+      // lights
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.font = `600 ${Math.round(rad * 0.85)}px ${mono}`;
+      nodes.forEach((nd, i) => {
+        const x = sx(pts[i]), y = sy(pts[i]);
+        let fill = bg, stroke = muted, alpha = 1;
+        if (showWaves) {
+          const hit = S.dists.reduce((s, d) => s + (d.get(nd.id) <= k ? 1 : 0), 0);
+          if (hit) { fill = accent; alpha = 0.18 + 0.82 * (hit / 4) ** 2; stroke = accent; }
+        }
+        ctx.beginPath(); ctx.arc(x, y, rad, 0, 2 * Math.PI);
+        ctx.fillStyle = bg; ctx.fill();
+        if (fill !== bg) { ctx.globalAlpha = alpha; ctx.fillStyle = fill; ctx.fill(); ctx.globalAlpha = 1; }
+        ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.globalAlpha = fill === bg ? 0.7 : 1; ctx.stroke(); ctx.globalAlpha = 1;
+        if (labels) {
+          ctx.fillStyle = fill !== bg && alpha > 0.6 ? bg : fg;
+          ctx.fillText(nd.id, x, y + 0.5);
+        }
+      });
+
+      // corners
+      if (ph !== 'tangled') {
+        const pulse = ph === 'corners' ? 0.5 + 0.5 * Math.sin(e * Math.PI * 4) : 0;
+        ctx.strokeStyle = accent2; ctx.lineWidth = 2;
+        for (const id of S.corners) {
+          const i = S.index.get(id);
+          ctx.beginPath(); ctx.arc(sx(pts[i]), sy(pts[i]), rad + 3 + pulse * 5, 0, 2 * Math.PI); ctx.stroke();
+        }
+      }
+
+      // Part 1: the middle
+      if (S.mid !== null && reached('waves')) {
+        const i = S.index.get(S.mid);
+        ring(pts[i], rad, accent, 3);
+        tag(pts[i], rad, `middle ${S.mid}`, accent, mono);
+      }
+
+      // Part 2: anchors, then the target with its coordinates
+      if (showPart2() && reached('waves')) {
+        const done = ph === 'done';
+        for (const a of S.anchors) {
+          const i = S.index.get(a.id);
+          ring(pts[i], rad, accent2, 2);
+          tag(pts[i], rad, done ? `${a.id} @ ${a.x},${a.y}` : a.id, accent2, mono);
+        }
+        if (done) {
+          const i = S.index.get(S.target);
+          ring(pts[i], rad, fg, 3);
+          crosshair(pts[i], fg);
+          tag(pts[i], rad, `${S.target} → ${S.answer[0]},${S.answer[1]}`, fg, mono, true, true);
+          axes(muted, mono, e);
+        }
+      }
+
+      frame(rule);
+      readout();
+    }
+
+    function ring(p, rad, colour, w) {
+      ctx.strokeStyle = colour; ctx.lineWidth = w;
+      ctx.beginPath(); ctx.arc(sx(p), sy(p), rad + 4, 0, 2 * Math.PI); ctx.stroke();
+    }
+    function crosshair(p, colour) {
+      const h = (S.n - 1) / 2, gap = Math.max(1.4, Math.min(11, scale * 0.3)) + 6;
+      ctx.strokeStyle = colour; ctx.globalAlpha = 0.35; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(sx(p), sy([0, h]) + gap); ctx.lineTo(sx(p), sy(p));
+      ctx.moveTo(sx([-h, 0]) - gap, sy(p)); ctx.lineTo(sx(p), sy(p));
+      ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+    }
+    function tag(p, rad, text, colour, mono, bold, below) {
+      ctx.font = `${bold ? 700 : 600} 12px ${mono}`;
+      const x = sx(p) + rad + 8, y = sy(p) + (below ? 1 : -1) * (rad + 8);
+      const w = ctx.measureText(String(text)).width;
+      ctx.fillStyle = css('--bg'); ctx.globalAlpha = 0.85; ctx.fillRect(x - 3, y - 9, w + 6, 18); ctx.globalAlpha = 1;
+      ctx.fillStyle = colour; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(text), x, y);
+      ctx.textAlign = 'center';
+    }
+    // puzzle-coordinate ticks once the grid is oriented (gaps in pixels, so small grids fit too)
+    function axes(muted, mono, e) {
+      const h = (S.n - 1) / 2, gap = Math.max(1.4, Math.min(11, scale * 0.3)) + 10;
+      const bottom = sy([0, h]) + gap, left = sx([-h, 0]) - gap;
+      const stride = [1, 2, 5, 10, 20, 50].find(s => s * scale >= 26) || 100;
+      ctx.globalAlpha = Math.min(1, e * 2); ctx.fillStyle = muted; ctx.font = `11px ${mono}`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+      for (let X = Math.ceil((off[0] - h) / stride) * stride; X <= off[0] + h; X += stride)
+        ctx.fillText(X, sx([X - off[0], 0]), bottom);
+      ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+      for (let Y = Math.ceil((off[1] - h) / stride) * stride; Y <= off[1] + h; Y += stride)
+        ctx.fillText(Y, left, sy([0, Y - off[1]]));
+      ctx.textAlign = 'right'; ctx.textBaseline = 'bottom';
+      ctx.fillText('x → y ↓', left, sy([0, -h]) - gap);
+      ctx.globalAlpha = 1;
+    }
+    function frame(rule) { ctx.strokeStyle = rule; ctx.lineWidth = 1; ctx.strokeRect(0.5, 0.5, W - 1, H - 1); }
+
+    function readout() {
+      if (!S) { ['r-phase', 'r-grid', 'r-mid', 'r-target'].forEach(id => $(id).textContent = '—'); $('r-phase').textContent = err ? 'error' : '—'; return; }
+      const { p } = current();
+      $('r-phase').textContent = p.label;
+      $('r-grid').textContent = `${S.n}×${S.n} · ${S.ids.length} lights`;
+      $('r-mid').textContent = reached('waves') ? (S.mid ?? 'none (even grid)') : '…';
+      $('r-target-wrap').style.display = part === 2 ? '' : 'none';
+      $('r-target').textContent = !S.orient ? S.p2err : T >= total ? `${S.target} → ${S.answer[0]},${S.answer[1]} ✓` : '…';
+      $('r-mid').textContent += part === 1 && T >= total && S.mid !== null ? ' ✓' : '';
+    }
+
+    // ---- hover --------------------------------------------------------------
+    canvas.addEventListener('mousemove', ev => {
+      const tip = $('tip');
+      if (!S) return;
+      const r = canvas.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
+      const { p, e } = current();
+      let best = -1, bd = 1e9;
+      nodes.forEach((nd, i) => {
+        const q = posOf(nd, p.key, e), d = (sx(q) - mx) ** 2 + (sy(q) - my) ** 2;
+        if (d < bd) { bd = d; best = i; }
+      });
+      const rad = Math.max(1.4, Math.min(11, scale * 0.3));
+      if (best < 0 || bd > (rad + 6) ** 2) { tip.style.display = 'none'; return; }
+      const id = nodes[best].id, wires = [...S.g.get(id)].join(', ');
+      let html = `<b>light ${id}</b> <span>wired to ${wires}</span>`;
+      if (reached('unfold')) { const [gr, gc] = S.grid.get(id); html += `<br><span>unfolded</span> r${gr} c${gc}`; }
+      if (showPart2() && T >= total) { const [a, b] = sym(S.orient.k, S.grid.get(id)); html += `<br><span>at</span> ${a + S.orient.dx},${b + S.orient.dy}`; }
+      tip.innerHTML = html; tip.style.display = 'block';
+      const sr = stage.getBoundingClientRect();
+      let tx = ev.clientX - sr.left + 14;
+      if (tx + tip.offsetWidth > sr.width - 4) tx = ev.clientX - sr.left - tip.offsetWidth - 14;
+      tip.style.left = tx + 'px'; tip.style.top = (ev.clientY - sr.top + 14) + 'px';
+    });
+    canvas.addEventListener('mouseleave', () => { $('tip').style.display = 'none'; });
+
+    // ---- animation ----------------------------------------------------------
+    let playing = false, raf = 0, last = 0;
+    const rate = () => 0.35 + (+$('speed').value / 100) * 1.65;   // timeline seconds per second
+    function setPlay(on) { playing = on; $('play').textContent = on ? 'pause' : 'play'; }
+    function stop() { setPlay(false); cancelAnimationFrame(raf); }
+
+    function play() {
+      if (!S) return;
+      if (playing) { stop(); return; }
+      if (T >= total) T = 0;
+      setPlay(true); last = performance.now();
+      (function tick(now) {
+        if (!playing) return;
+        T = Math.min(total, T + (now - last) / 1000 * rate()); last = now;
+        draw();
+        if (T >= total) setPlay(false); else raf = requestAnimationFrame(tick);
+      })(last);
+    }
+    function step() {
+      if (!S) return;
+      stop();
+      const next = phases.find(p => p.end > T + 1e-9);
+      T = next ? next.end : total;
+      draw();
+    }
+    function reset() { stop(); T = 0; draw(); }
+
+    function load(text, anchors, target) {
+      stop();
+      try { build(solve(text, anchors, target.trim())); }
+      catch (ex) { S = null; err = ex.message; }
+      draw();
+      return !err;
+    }
+
+    // ---- controls -----------------------------------------------------------
+    const demo = makeDemo();
+    function fill(text, anchors, target) { $('src').value = text; $('anchors').value = anchors; $('target').value = target; }
+
+    $('play').onclick = play;
+    $('step').onclick = step;
+    $('reset').onclick = reset;
+    $('variant').onclick = () => {
+      part = part === 2 ? 1 : 2;
+      $('variant').textContent = part === 2 ? 'part 2: orient' : 'part 1: middle';
+      stop();
+      if (S) makeTimeline();
+      draw();
+    };
+    $('run').onclick = () => {
+      const ok = load($('src').value.replace(/\r/g, ''), $('anchors').value, $('target').value);
+      $('src').style.borderColor = ok ? '' : (css('--accent-2') || 'crimson');
+    };
+    $('real').onclick = () => { $('anchors').value = REAL_ANCHORS; $('target').value = REAL_TARGET; };
+    $('example').onclick = () => { fill(EXAMPLE, EXAMPLE_ANCHORS, EXAMPLE_TARGET); $('run').onclick(); };
+    $('demo').onclick = () => { fill(demo.text, demo.anchors, demo.target); $('run').onclick(); };
+
+    fill(demo.text, demo.anchors, demo.target);
+    load(demo.text, demo.anchors, demo.target);
+    window.addEventListener('resize', draw);
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+  })();
+  </script>
+</body>
+</html>
